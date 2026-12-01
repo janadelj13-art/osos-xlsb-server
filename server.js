@@ -609,6 +609,106 @@ async function mapWithConcurrency(items, limit, fn) {
   return results;
 }
 
+/* =================================================================
+ * بيانات العربية من الشهادة (للإكسل): الهيكل + المصنع + الطراز + اللون
+ * -----------------------------------------------------------------
+ * شهادات سجل: الحروف العربي أشكال (glyph) في خط Microsoft Sans Serif -> نفس جدول SIJIL_GID_AR
+ * اللي بيقرا اللوحة. القيمة = العناصر اللي على نفس سطر العنوان وعلى شماله (لحد العنوان اللي قبله).
+ * لو فيه شكل حرف مش في الجدول (؟) -> OCR على مكان القيمة بس (ملاذ أخير).
+ * شهادات توثيق: النص بيتقري عادي -> من extractCertFields (المصنع / نوع الأصل / لون الأصل / رقم الهيكل).
+ * ================================================================= */
+function sijilDecodeValue(str) {
+  // النص بالترتيب المرئي (شمال -> يمين): العربي بيتقلب، والإنجليزي/الأرقام اللي جنب بعض تفضل بترتيبها
+  const rev = [...String(str || "")].reverse();
+  const out = [];
+  let run = [];
+  const flush = () => { if (run.length) { out.push(run.reverse().join("")); run = []; } };
+  for (const ch of rev) {
+    const cp = ch.codePointAt(0);
+    if (/[A-Za-z0-9.\-\/]/.test(ch)) { run.push(ch); continue; }
+    flush();
+    if (ch === " ") { out.push(" "); continue; }
+    if (ch === ":") continue;
+    if (cp < 128) { out.push(ch); continue; }
+    let t = SIJIL_GID_AR[cp];
+    if (t === "ھ") t = "ه";
+    out.push(t || "?");
+  }
+  flush();
+  return out.join("").replace(/\s+/g, " ").trim();
+}
+async function ocrValueBand(page, x0, x1, yMid, debugId) {
+  return runInOcrQueue(async () => {
+    const worker = await getOcrWorker();
+    const v1 = page.getViewport({ scale: 1.0 });
+    const S = 8;
+    const vp = page.getViewport({ scale: S });
+    await createIsomorphicCanvasFactory(() => import("@napi-rs/canvas"));
+    const top = Math.max(0, (v1.height - (yMid + 10)) * S);
+    const w = Math.max(8, Math.round((x1 - x0) * S)), h = Math.round(16 * S);
+    const canvas = createCanvas(w, h);
+    const ctx = canvas.getContext("2d");
+    ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h);
+    ctx.translate(-x0 * S, -top);
+    await page.render({ canvas, canvasContext: ctx, viewport: vp }).promise;
+    let timer;
+    try {
+      const r = await Promise.race([worker.recognize(canvas.toBuffer("image/png")),
+        new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("recognize-timeout")), 15000); })]);
+      const txt = String((r && r.data && r.data.text) || "").replace(/[^؀-ۿA-Za-z0-9 \-]/g, " ").replace(/\s+/g, " ").trim();
+      console.log("[veh-ocr] id=" + debugId + " -> " + JSON.stringify(txt));
+      return txt;
+    } catch (e) { return ""; } finally { clearTimeout(timer); }
+  });
+}
+async function extractVehicle(pdf, debugId) {
+  const out = { v: "", mk: "", md: "", co: "" };
+  const page = await pdf.getPage(1);
+  const content = await page.getTextContent();
+  const items = content.items.filter((it) => it.str && it.str.trim());
+  const vinIt = items.find((it) => /^[A-HJ-NPR-Z0-9]{17}$/.test(it.str.trim()));
+  if (vinIt) out.v = vinIt.str.trim();
+  const lab = {};
+  for (const it of items) {
+    const t = sijilDecodeLabel(it.str);
+    if (!lab.mk && /^المصنع$/.test(t)) lab.mk = it;
+    else if (!lab.md && /^نوعالمركبة$/.test(t)) lab.md = it;
+    else if (!lab.co && /^لونالمركبة$/.test(t)) lab.co = it;
+  }
+  if (lab.mk || lab.md || lab.co) {
+    for (const k of ["mk", "md", "co"]) {
+      const label = lab[k];
+      if (!label) continue;
+      const ly = label.transform[5], lx = label.transform[4];
+      const row = items.filter((it) => it !== label && Math.abs(it.transform[5] - ly) < 3 && it.transform[4] < lx)
+        .sort((a, b) => a.transform[4] - b.transform[4]);
+      let start = 0;
+      row.forEach((it, i) => { if (/:\s*$/.test(it.str) || /^\s*:/.test(it.str)) start = i + 1; });
+      const vals = row.slice(start);
+      if (!vals.length) continue;
+      let txt = vals.slice().reverse().map((it) => sijilDecodeValue(it.str)).join(" ").replace(/\s+/g, " ").trim();
+      if (/\?/.test(txt) || !txt) {
+        const x0 = Math.min(...vals.map((it) => it.transform[4])) - 14;
+        const x1 = Math.max(...vals.map((it) => it.transform[4] + (it.width || 0))) + 10;
+        try { txt = await withTimeout(ocrValueBand(page, x0, x1, ly, debugId), OCR_TIMEOUT_MS, ""); } catch (e) { txt = ""; }
+      }
+      if (/^none$/i.test(txt)) txt = "";
+      out[k] = txt;
+    }
+    return out;
+  }
+  // توثيق: النص عادي
+  try {
+    const r = await extractCertFields(pdf, { showText: __pdfOpsShowText });
+    const F = (r && r.fields) || {};
+    out.mk = F["المصنع"] || "";
+    out.md = F["نوع الأصل (الطراز)"] || "";
+    out.co = F["لون الأصل"] || "";
+    if (!out.v) out.v = String(F["رقم الهيكل"] || "").replace(/\s+/g, "");
+  } catch (e) {}
+  return out;
+}
+
 const CERT_RESOLVE_PER_ITEM_TIMEOUT_MS = 15000; // 15 ثانية أقصى حد للملف الواحد — لو زاد، نعتبره فشل ونكمل اللي بعده
 
 function withTimeout(promise, ms, fallbackValue) {
@@ -639,8 +739,13 @@ async function resolveOnePlateRaw(id, mode, authHeader) {
     const buf = await res.arrayBuffer();
     pdf = await getDocumentProxy(new Uint8Array(buf));
     const { text } = await extractText(pdf, { mergePages: true });
-    const wantPlate = mode !== "lessor";   // mode: "lessor" = أسماء الشركات بس | "plate" = أرقام اللوحات بس | غير كده = الاتنين
-    const wantLessor = mode !== "plate";
+    // mode: "lessor" = أسماء الشركات بس | "plate" = أرقام اللوحات بس | غير كده = الاتنين
+    // + "+veh" = كمان بيانات العربية (الهيكل/المصنع/الطراز/اللون) | "veh" لوحده = بيانات العربية بس
+    const mStr = String(mode || "both");
+    const wantVeh = /veh/.test(mStr);
+    const base = mStr.replace(/\+?veh/, "") || "none";
+    const wantPlate = base !== "lessor" && base !== "none";
+    const wantLessor = base !== "plate" && base !== "none";
     let result = null;
     // شهادات سجل: من مكان الحقل في الصفحة (الأدق، وبيقرا العربي من غير OCR)
     // الترتيب: الإنجليزي الأول (سجل بالمكان، وبعده عنوان الحقل في النص)، وبعدين العربي
@@ -663,7 +768,9 @@ async function resolveOnePlateRaw(id, mode, authHeader) {
     let lessor = null;
     if (wantLessor) { try { lessor = await resolveLessor(pdf, text || "", id); } catch (e) { lessor = null; } }
     if (result) result = englishPlateToArabic(result); // اللوحة الإنجليزي تتكتب بالحروف العربي
-    return { plate: result, lessor };
+    let veh = null;
+    if (wantVeh) { try { veh = await extractVehicle(pdf, id); } catch (e) { veh = null; } }
+    return { plate: result, lessor, veh };
   } finally {
     clearTimeout(abortTimer);
   }
@@ -963,6 +1070,7 @@ const AUTO_FLUSH_MS = 30000;    // كل 30 ثانية: اللي اتقرا يت�
 // الافتراضي 12 (محتاج --cpu 2 --memory 2Gi). ممكن تتغير من المتغير AUTO_CONCURRENCY من غير رفع كود.
 const AUTO_CONCURRENCY = Math.max(1, Math.min(32, Number(process.env.AUTO_CONCURRENCY || 12)));
 const AUTO_MAX_ATTEMPTS = 3;
+const AUTO_VEH_ATTEMPTS = 2;    // محاولات قراية بيانات العربية (الهيكل/المصنع/الطراز/اللون) للشهادة
 let autoRunning = false;
 let gcpTok = { v: "", exp: 0 };
 
@@ -1001,6 +1109,12 @@ async function fsGetDay(day) {
       l: (f.l && f.l.stringValue) || "",
       c: (f.c && f.c.stringValue) || "",
       a: Number((f.a && f.a.integerValue) || 0),
+      // بيانات العربية للإكسل (الهيكل / المصنع / الطراز / اللون) + عدد محاولات قرايتها
+      v: (f.v && f.v.stringValue) || "",
+      mk: (f.mk && f.mk.stringValue) || "",
+      md: (f.md && f.md.stringValue) || "",
+      co: (f.co && f.co.stringValue) || "",
+      va: Number((f.va && f.va.integerValue) || 0),
       // r: 1 = اتضافت للتقرير، 0 = مستنية تتضاف، -1 = قديمة (قبل الحقل ده -- بنعتبرها اتضافت)
       r: (f.r && f.r.integerValue != null) ? Number(f.r.integerValue) : -1
     };
@@ -1019,7 +1133,12 @@ async function fsSaveDay(day, entries) {
       l: { stringValue: e.l || "" },
       c: { stringValue: e.c || "" },
       a: { integerValue: String(e.a || 0) },
-      r: { integerValue: String(e.r == null ? -1 : e.r) }
+      r: { integerValue: String(e.r == null ? -1 : e.r) },
+      v: { stringValue: e.v || "" },
+      mk: { stringValue: e.mk || "" },
+      md: { stringValue: e.md || "" },
+      co: { stringValue: e.co || "" },
+      va: { integerValue: String(e.va || 0) }
     } } };
   }
   const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
@@ -1939,7 +2058,9 @@ async function autoRunBody() {
       // اتقرت (لوحة + شركة) بس لسه ماتضافتش للتقرير (الجولة اللي فاتت اتقطعت قبل ما تضيفها)
       const fAge = Date.now() - (Date.parse(f.createdTime || f.modifiedTime || "") || Date.now());
       const pendingRep = !!(e && e.p && e.l && e.r === 0 && fAge <= AUTO_REPORT_MAX_AGE_MS);
-      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep) todo.push({ f, d, prev: e || null, fp, pendingRep });
+      // بيانات العربية (للإكسل) لسه مااتقرتش -> الشهادة تتفتح تاني (لحد محاولتين)
+      const needVeh = !!(e && !e.v && !e.mk && (e.va || 0) < AUTO_VEH_ATTEMPTS);
+      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || needVeh) todo.push({ f, d, prev: e || null, fp, pendingRep });
     }
   }
   todo.sort((x, y) => (Date.parse(y.f.createdTime || y.f.modifiedTime || "") || 0) - (Date.parse(x.f.createdTime || x.f.modifiedTime || "") || 0));
@@ -1969,13 +2090,23 @@ async function autoRunBody() {
     if (Date.now() - t0 > AUTO_BUDGET_MS) break;
     const chunk = queue.slice(i, i + CHUNK);
     const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
-      if (it.pendingRep) return { plate: it.prev.p, lessor: { name: it.prev.l, cr: it.prev.c || null } };
-      if (needsOpenName(it.f.name)) return resolveOnePlate(it.f.id, "both", serverHdr);
-      // اسم الشركة متقري قبل كده واللوحة من الاسم -> مش محتاجين نفتح الملف
-      if (it.prev && it.prev.l && it.fp) return { plate: it.fp, lessor: { name: it.prev.l, cr: it.prev.c || null } };
-      // اسم الملف هو اللوحة: نقرا اسم الشركة بس (أسرع)
-      const r = await resolveOnePlate(it.f.id, "lessor", serverHdr);
-      return Object.assign({}, r || {}, { plate: plateFromFileName(it.f.name) || (r && r.plate) || null });
+      const haveVeh = !!(it.prev && (it.prev.v || it.prev.mk));
+      const vehDone = haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS);
+      let r;
+      if (it.pendingRep) r = { plate: it.prev.p, lessor: { name: it.prev.l, cr: it.prev.c || null } };
+      else if (needsOpenName(it.f.name)) r = await resolveOnePlate(it.f.id, vehDone ? "both" : "both+veh", serverHdr);
+      // اسم الشركة متقري قبل كده واللوحة من الاسم -> مش محتاجين نفتح الملف (غير لو بيانات العربية ناقصة)
+      else if (it.prev && it.prev.l && it.fp) r = { plate: it.fp, lessor: { name: it.prev.l, cr: it.prev.c || null } };
+      else {
+        // اسم الملف هو اللوحة: نقرا اسم الشركة بس (أسرع) + بيانات العربية
+        const rr = await resolveOnePlate(it.f.id, vehDone ? "lessor" : "lessor+veh", serverHdr);
+        r = Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null });
+      }
+      if (!vehDone && !(r && r.veh)) {
+        const rv = await resolveOnePlate(it.f.id, "veh", serverHdr);
+        r = Object.assign({}, r || {}, { veh: (rv && rv.veh) || null, vehTried: true });
+      } else if (!vehDone) r = Object.assign({}, r, { vehTried: true });
+      return r;
     });
     const save = {};
     chunk.forEach((it, k) => {
@@ -1998,7 +2129,10 @@ async function autoRunBody() {
       }
       // r: 0 = مستنية تتضاف (بتتعلّم 1 بعد ما التقرير يتحفظ)، غير كده 1 (خلصت أو مش هتدخل تقرير)
       const rf = added ? 0 : (reportedBefore ? prev.r : (p && l ? 1 : 0));
-      const entry = { p, l, c, a: it.pendingRep ? prev.a : prev.a + 1, r: rf };
+      const vh = (r && r.veh) || {};
+      const entry = { p, l, c, a: it.pendingRep ? prev.a : prev.a + 1, r: rf,
+        v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
+        va: (prev.va || 0) + (r && r.vehTried ? 1 : 0) };
       (save[it.d] = save[it.d] || {})[it.f.id] = entry;
       if (added) repIds.push({ d: it.d, id: it.f.id, e: entry });
       processed++;
