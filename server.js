@@ -2106,7 +2106,8 @@ async function autoLock(ms) {
   const hdr = { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" };
   try {
     const g = await fetch(url, { headers: hdr });
-    if (g.ok) { const d = await g.json(); const until = Number((((d.fields || {}).until || {}).integerValue) || 0); if (until > Date.now()) return false; }
+    // القفل بيتجدد كل شوية (AUTO_LOCK_MS)، فلو قيمته أبعد من كده يبقى من النسخة القديمة (قفل ساعة) أو جولة ماتت مع التحديث -> نتجاهله
+    if (g.ok) { const d = await g.json(); const until = Number((((d.fields || {}).until || {}).integerValue) || 0); if (until > Date.now() && until - Date.now() <= AUTO_LOCK_MS + 60000) return false; }
   } catch (e) {}
   const r = await fetch(url + "?updateMask.fieldPaths=until", { method: "PATCH", headers: hdr, body: JSON.stringify({ fields: { until: { integerValue: String(Date.now() + ms) } } }) });
   return r.ok;
@@ -2117,8 +2118,16 @@ async function autoUnlock() {
   } catch (e) {}
 }
 
+// قفل الجولة: 6 دقايق وبيتجدد مع كل دفعة شهادات. لو السيرفر اتحدّث أو الجولة ماتت في النص، القفل بيفك لوحده بعد 6 دقايق
+// (كان ساعة كاملة: أي رفع للسيرفر في نص جولة كان بيوقف الجولات والتقارير ساعة)
+const AUTO_LOCK_MS = 6 * 60 * 1000;
+async function autoLockRenew() {
+  try {
+    await fetch(FS_DOCS + "/serverState/autoRun?updateMask.fieldPaths=until", { method: "PATCH", headers: { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" }, body: JSON.stringify({ fields: { until: { integerValue: String(Date.now() + AUTO_LOCK_MS) } } }) });
+  } catch (e) {}
+}
 async function autoRunOnce() {
-  if (!(await autoLock(AUTO_BUDGET_MS + 120000))) return { skipped: "locked" };
+  if (!(await autoLock(AUTO_LOCK_MS))) return { skipped: "locked" };
   try { return await autoRunBody(); } finally { await autoUnlock(); }
 }
 
@@ -2186,6 +2195,7 @@ async function autoRunBody() {
   const CHUNK = AUTO_CONCURRENCY * 3;
   for (let i = 0; i < queue.length; i += CHUNK) {
     if (Date.now() - t0 > AUTO_BUDGET_MS) break;
+    await autoLockRenew();
     const chunk = queue.slice(i, i + CHUNK);
     const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
       const haveVeh = !!(it.prev && (it.prev.v || it.prev.mk));
