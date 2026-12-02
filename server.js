@@ -661,11 +661,19 @@ async function ocrValueBand(page, x0, x1, yMid, debugId) {
     } catch (e) { return ""; } finally { clearTimeout(timer); }
   });
 }
+function certNeedRp(e, name) {
+  if (!e || e.rp || (e.ra || 0) >= AUTO_VEH_ATTEMPTS) return false;
+  return !/REPO-\d+-\d+/i.test(String(name || ""));   // اسم الملف REPO = هو رقم الشهادة
+}
+
 async function extractVehicle(pdf, debugId) {
-  const out = { v: "", mk: "", md: "", co: "" };
+  const out = { v: "", mk: "", md: "", co: "", rp: "" };
   const page = await pdf.getPage(1);
   const content = await page.getTextContent();
   const items = content.items.filter((it) => it.str && it.str.trim());
+  // رقم الشهادة: سجل = REPO-xxx-xxxxxxxx (مكتوب في الشهادة نفسها حتى لو اسم الملف لوحة)
+  const repoIt = items.find((it) => /REPO-\d+-\d+/.test(it.str));
+  if (repoIt) out.rp = repoIt.str.match(/REPO-\d+-\d+/)[0];
   const vinIt = items.find((it) => /^[A-HJ-NPR-Z0-9]{17}$/.test(it.str.trim()));
   if (vinIt) out.v = vinIt.str.trim();
   const lab = {};
@@ -705,6 +713,8 @@ async function extractVehicle(pdf, debugId) {
     out.md = F["نوع الأصل (الطراز)"] || "";
     out.co = F["لون الأصل"] || "";
     if (!out.v) out.v = String(F["رقم الهيكل"] || "").replace(/\s+/g, "");
+    // توثيق: رقم الشهادة = «رقم السند»
+    if (!out.rp) out.rp = String(F["رقم السند"] || "").replace(/\s+/g, "");
   } catch (e) {}
   return out;
 }
@@ -1115,6 +1125,9 @@ async function fsGetDay(day) {
       md: (f.md && f.md.stringValue) || "",
       co: (f.co && f.co.stringValue) || "",
       va: Number((f.va && f.va.integerValue) || 0),
+      // رقم الشهادة (REPO / رقم السند) + عدد محاولات قرايته
+      rp: (f.rp && f.rp.stringValue) || "",
+      ra: Number((f.ra && f.ra.integerValue) || 0),
       // r: 1 = اتضافت للتقرير، 0 = مستنية تتضاف، -1 = قديمة (قبل الحقل ده -- بنعتبرها اتضافت)
       r: (f.r && f.r.integerValue != null) ? Number(f.r.integerValue) : -1
     };
@@ -1138,7 +1151,9 @@ async function fsSaveDay(day, entries) {
       mk: { stringValue: e.mk || "" },
       md: { stringValue: e.md || "" },
       co: { stringValue: e.co || "" },
-      va: { integerValue: String(e.va || 0) }
+      va: { integerValue: String(e.va || 0) },
+      rp: { stringValue: e.rp || "" },
+      ra: { integerValue: String(e.ra || 0) }
     } } };
   }
   const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
@@ -2060,7 +2075,9 @@ async function autoRunBody() {
       const pendingRep = !!(e && e.p && e.l && e.r === 0 && fAge <= AUTO_REPORT_MAX_AGE_MS);
       // بيانات العربية (للإكسل) لسه مااتقرتش -> الشهادة تتفتح تاني (لحد محاولتين)
       const needVeh = !!(e && !e.v && !e.mk && (e.va || 0) < AUTO_VEH_ATTEMPTS);
-      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || needVeh) todo.push({ f, d, prev: e || null, fp, pendingRep });
+      // رقم الشهادة (REPO / رقم السند) لسه مااتقراش واسم الملف مش REPO -> تتفتح تاني (لحد محاولتين)
+      const needRp = !!(e && certNeedRp(e, f.name));
+      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || needVeh || needRp) todo.push({ f, d, prev: e || null, fp, pendingRep });
     }
   }
   todo.sort((x, y) => (Date.parse(y.f.createdTime || y.f.modifiedTime || "") || 0) - (Date.parse(x.f.createdTime || x.f.modifiedTime || "") || 0));
@@ -2091,7 +2108,8 @@ async function autoRunBody() {
     const chunk = queue.slice(i, i + CHUNK);
     const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
       const haveVeh = !!(it.prev && (it.prev.v || it.prev.mk));
-      const vehDone = haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS);
+      const rpNeed = !!(it.prev && certNeedRp(it.prev, it.f.name));
+      const vehDone = (haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS)) && !rpNeed;
       let r;
       if (it.pendingRep) r = { plate: it.prev.p, lessor: { name: it.prev.l, cr: it.prev.c || null } };
       else if (needsOpenName(it.f.name)) r = await resolveOnePlate(it.f.id, vehDone ? "both" : "both+veh", serverHdr);
@@ -2106,6 +2124,7 @@ async function autoRunBody() {
         const rv = await resolveOnePlate(it.f.id, "veh", serverHdr);
         r = Object.assign({}, r || {}, { veh: (rv && rv.veh) || null, vehTried: true });
       } else if (!vehDone) r = Object.assign({}, r, { vehTried: true });
+      if (r && r.vehTried && rpNeed) r.rpTried = true;
       return r;
     });
     const save = {};
@@ -2132,7 +2151,8 @@ async function autoRunBody() {
       const vh = (r && r.veh) || {};
       const entry = { p, l, c, a: it.pendingRep ? prev.a : prev.a + 1, r: rf,
         v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
-        va: (prev.va || 0) + (r && r.vehTried ? 1 : 0) };
+        va: (prev.va || 0) + (r && r.vehTried ? 1 : 0),
+        rp: vh.rp || prev.rp || "", ra: (prev.ra || 0) + (r && (r.rpTried || (r.vehTried && !it.prev)) ? 1 : 0) };
       (save[it.d] = save[it.d] || {})[it.f.id] = entry;
       if (added) repIds.push({ d: it.d, id: it.f.id, e: entry });
       processed++;
