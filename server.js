@@ -2153,10 +2153,15 @@ async function autoRunBody() {
       // رقم الشهادة (REPO / رقم السند) لسه مااتقراش واسم الملف مش REPO -> تتفتح تاني (لحد محاولتين)
       const needRp = !!(e && certNeedRp(e, f.name));
       const needVer = certNeedVer(e);
-      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || needVeh || needRp || needVer) todo.push({ f, d, prev: e || null, fp, pendingRep });
+      // pri 0 = شهادة جديدة / لوحة أو شركة ناقصة / مستنية التقرير (دي اللي التقارير اليومية مستنياها)
+      // pri 1 = إعادة قراية بيانات العربية/رقم الشهادة/الاسم بس (للإكسيل) -> بعدهم، ومابتأخرش التقارير
+      const pri0 = !e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep;
+      if (pri0 || needVeh || needRp || needVer) todo.push({ f, d, prev: e || null, fp, pendingRep, pri: pri0 ? 0 : 1 });
     }
   }
-  todo.sort((x, y) => (Date.parse(y.f.createdTime || y.f.modifiedTime || "") || 0) - (Date.parse(x.f.createdTime || x.f.modifiedTime || "") || 0));
+  todo.sort((x, y) => (x.pri - y.pri) || ((Date.parse(y.f.createdTime || y.f.modifiedTime || "") || 0) - (Date.parse(x.f.createdTime || x.f.modifiedTime || "") || 0)));
+  const priTotal = todo.filter((x) => x.pri === 0).length;
+  let priDone = 0;
   const queue = isFinite(AUTO_MAX_PER_RUN) ? todo.slice(0, AUTO_MAX_PER_RUN) : todo;
 
   let processed = 0, plates = 0, lessors = 0, fresh = 0, freshHidden = 0;
@@ -2235,6 +2240,7 @@ async function autoRunBody() {
       (save[it.d] = save[it.d] || {})[it.f.id] = entry;
       if (added) repIds.push({ d: it.d, id: it.f.id, e: entry });
       processed++;
+      if (it.pri === 0) priDone++;
     });
     for (const d of Object.keys(save)) await fsSaveDay(d, save[d]);
     if (Date.now() - lastFlush >= AUTO_FLUSH_MS) await flushReports();
@@ -2242,7 +2248,8 @@ async function autoRunBody() {
   await flushReports();
   // خلّصنا كل الشهادات اللي كانت مستنية؟ -> دلوقتي بس إشعار التقارير اليومية (مرة واحدة بكل الجديد)
   let repPush = null;
-  if (AUTO_REPORTS && processed >= todo.length) {
+  // التقارير بتظهر/الإشعار بيطلع لما الشهادات الجديدة تخلص -- مش مستنيين إعادة قراية بيانات العربية
+  if (AUTO_REPORTS && priDone >= priTotal) {
     try { repPush = await pushPendingReports(); } catch (e) { repPush = { error: String((e && e.message) || e).slice(0, 200) }; }
   }
   let push = null;
