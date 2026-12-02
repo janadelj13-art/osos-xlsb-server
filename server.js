@@ -661,9 +661,61 @@ async function ocrValueBand(page, x0, x1, yMid, debugId) {
     } catch (e) { return ""; } finally { clearTimeout(timer); }
   });
 }
+// نسخة قراية بيانات العربية: 2 = سجل بيتقري من أوامر الرسم (تويوتا/كورولا/ابيض كاملين).
+// الشهادات اللي اتقرت بالنسخة القديمة بتتقري تاني مرة واحدة.
+const VEH_VER = 2;
+function certNeedVer(e) {
+  return !!(e && (e.v || e.mk) && (e.vv || 0) < VEH_VER && (e.vr || 0) < 1);
+}
 function certNeedRp(e, name) {
   if (!e || e.rp || (e.ra || 0) >= AUTO_VEH_ATTEMPTS) return false;
   return !/REPO-\d+-\d+/i.test(String(name || ""));   // اسم الملف REPO = هو رقم الشهادة
+}
+
+// ===== سجل: قراية القيم من أوامر الرسم نفسها (كل قيمة = أمر كتابة واحد بمكانه) =====
+// getTextContent بتاع pdf.js بيلزق أول حروف القيمة في العنوان اللي جنبها (تويوتا -> «تويو»، كورولا -> «كورو»)
+// وبيحط مسافات جوه الكلمة («ابي ض»). أوامر الرسم بتدّي كل قيمة كاملة ومظبوطة.
+let __pdfOpsSijil = { showText: 44, moveText: 40, setTextMatrix: 42, beginText: 31 };
+(async () => { try { const m = require("unpdf"); if (typeof m.getResolvedPDFJS === "function") { const p = await m.getResolvedPDFJS(); if (p && p.OPS) __pdfOpsSijil = { showText: p.OPS.showText, moveText: p.OPS.moveText, setTextMatrix: p.OPS.setTextMatrix, beginText: p.OPS.beginText }; } } catch (e) {} })();
+async function sijilRunsFromOps(page) {
+  const O = __pdfOpsSijil;
+  const ol = await page.getOperatorList();
+  const runs = [];
+  let lx = 0, ly = 0;
+  for (let i = 0; i < ol.fnArray.length; i++) {
+    const fn = ol.fnArray[i], a = ol.argsArray[i];
+    if (fn === O.beginText) { lx = 0; ly = 0; }
+    else if (fn === O.moveText && a) { lx += Number(a[0]) || 0; ly += Number(a[1]) || 0; }
+    else if (fn === O.setTextMatrix && a) { lx = Number(a[4]) || 0; ly = Number(a[5]) || 0; }
+    else if (fn === O.showText && a && Array.isArray(a[0])) {
+      let str = "";
+      for (const g of a[0]) {
+        if (!g || typeof g !== "object") continue;
+        const c = g.originalCharCode;
+        if (c === 3 || c === 32) str += " ";
+        else if (c === 29 || c === 58) str += ":";
+        else if (c >= 33 && c < 127) str += String.fromCharCode(c);
+        else if (c >= 128) str += String.fromCodePoint(c);
+      }
+      if (str.trim()) runs.push({ x: lx, y: ly, str });
+    }
+  }
+  return runs;
+}
+function sijilValuesFromRuns(runs) {
+  const want = { mk: /^المصنع$/, md: /^نوعالمركبة$/, co: /^لونالمركبة$/ };
+  const isLabel = (r) => /:/.test(r.str);
+  const out = {};
+  for (const k of Object.keys(want)) {
+    const label = runs.find((r) => isLabel(r) && want[k].test(sijilDecodeLabel(r.str)));
+    if (!label) continue;
+    // القيمة = أقرب كتابة على شمال العنوان في نفس السطر، ومش عنوان تاني
+    const cands = runs.filter((r) => r !== label && Math.abs(r.y - label.y) < 3 && r.x < label.x).sort((a, b) => b.x - a.x);
+    const v = cands[0];
+    if (!v || isLabel(v)) { out[k] = ""; continue; }
+    out[k] = sijilDecodeValue(v.str).replace(/\s+/g, " ").trim();
+  }
+  return out;
 }
 
 async function extractVehicle(pdf, debugId) {
@@ -684,7 +736,10 @@ async function extractVehicle(pdf, debugId) {
     else if (!lab.co && /^لونالمركبة$/.test(t)) lab.co = it;
   }
   if (lab.mk || lab.md || lab.co) {
+    let fromOps = {};
+    try { fromOps = sijilValuesFromRuns(await sijilRunsFromOps(page)); } catch (e) { fromOps = {}; }
     for (const k of ["mk", "md", "co"]) {
+      if (fromOps[k] && !/\?/.test(fromOps[k])) { out[k] = /^none$/i.test(fromOps[k]) ? "" : fromOps[k]; continue; }
       const label = lab[k];
       if (!label) continue;
       const ly = label.transform[5], lx = label.transform[4];
@@ -1128,6 +1183,8 @@ async function fsGetDay(day) {
       // رقم الشهادة (REPO / رقم السند) + عدد محاولات قرايته
       rp: (f.rp && f.rp.stringValue) || "",
       ra: Number((f.ra && f.ra.integerValue) || 0),
+      vv: Number((f.vv && f.vv.integerValue) || 0),
+      vr: Number((f.vr && f.vr.integerValue) || 0),
       // r: 1 = اتضافت للتقرير، 0 = مستنية تتضاف، -1 = قديمة (قبل الحقل ده -- بنعتبرها اتضافت)
       r: (f.r && f.r.integerValue != null) ? Number(f.r.integerValue) : -1
     };
@@ -1153,7 +1210,9 @@ async function fsSaveDay(day, entries) {
       co: { stringValue: e.co || "" },
       va: { integerValue: String(e.va || 0) },
       rp: { stringValue: e.rp || "" },
-      ra: { integerValue: String(e.ra || 0) }
+      ra: { integerValue: String(e.ra || 0) },
+      vv: { integerValue: String(e.vv || 0) },
+      vr: { integerValue: String(e.vr || 0) }
     } } };
   }
   const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
@@ -2077,7 +2136,8 @@ async function autoRunBody() {
       const needVeh = !!(e && !e.v && !e.mk && (e.va || 0) < AUTO_VEH_ATTEMPTS);
       // رقم الشهادة (REPO / رقم السند) لسه مااتقراش واسم الملف مش REPO -> تتفتح تاني (لحد محاولتين)
       const needRp = !!(e && certNeedRp(e, f.name));
-      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || needVeh || needRp) todo.push({ f, d, prev: e || null, fp, pendingRep });
+      const needVer = certNeedVer(e);
+      if (!e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || needVeh || needRp || needVer) todo.push({ f, d, prev: e || null, fp, pendingRep });
     }
   }
   todo.sort((x, y) => (Date.parse(y.f.createdTime || y.f.modifiedTime || "") || 0) - (Date.parse(x.f.createdTime || x.f.modifiedTime || "") || 0));
@@ -2109,7 +2169,8 @@ async function autoRunBody() {
     const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
       const haveVeh = !!(it.prev && (it.prev.v || it.prev.mk));
       const rpNeed = !!(it.prev && certNeedRp(it.prev, it.f.name));
-      const vehDone = (haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS)) && !rpNeed;
+      const verNeed = certNeedVer(it.prev);
+      const vehDone = (haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS)) && !rpNeed && !verNeed;
       let r;
       if (it.pendingRep) r = { plate: it.prev.p, lessor: { name: it.prev.l, cr: it.prev.c || null } };
       else if (needsOpenName(it.f.name)) r = await resolveOnePlate(it.f.id, vehDone ? "both" : "both+veh", serverHdr);
@@ -2125,6 +2186,7 @@ async function autoRunBody() {
         r = Object.assign({}, r || {}, { veh: (rv && rv.veh) || null, vehTried: true });
       } else if (!vehDone) r = Object.assign({}, r, { vehTried: true });
       if (r && r.vehTried && rpNeed) r.rpTried = true;
+      if (r && r.vehTried && verNeed) r.verTried = true;
       return r;
     });
     const save = {};
@@ -2152,7 +2214,8 @@ async function autoRunBody() {
       const entry = { p, l, c, a: it.pendingRep ? prev.a : prev.a + 1, r: rf,
         v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
         va: (prev.va || 0) + (r && r.vehTried ? 1 : 0),
-        rp: vh.rp || prev.rp || "", ra: (prev.ra || 0) + (r && (r.rpTried || (r.vehTried && !it.prev)) ? 1 : 0) };
+        rp: vh.rp || prev.rp || "", ra: (prev.ra || 0) + (r && (r.rpTried || (r.vehTried && !it.prev)) ? 1 : 0),
+        vv: (r && r.veh && (r.veh.v || r.veh.mk)) ? VEH_VER : (prev.vv || 0), vr: (prev.vr || 0) + (r && r.verTried ? 1 : 0) };
       (save[it.d] = save[it.d] || {})[it.f.id] = entry;
       if (added) repIds.push({ d: it.d, id: it.f.id, e: entry });
       processed++;
