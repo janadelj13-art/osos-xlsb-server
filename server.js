@@ -663,7 +663,7 @@ async function ocrValueBand(page, x0, x1, yMid, debugId) {
 }
 // نسخة قراية بيانات العربية: 2 = سجل بيتقري من أوامر الرسم (تويوتا/كورولا/ابيض كاملين).
 // الشهادات اللي اتقرت بالنسخة القديمة بتتقري تاني مرة واحدة.
-const VEH_VER = 3;   // 3 = + حروف ناقصة (غ/ش/ث/ي): «بكب غمارتين»، «راش»
+const VEH_VER = 4;   // 4 = + اسم المستأجر (المستخدم الفعلي).    // 3 = + حروف ناقصة (غ/ش/ث/ي): «بكب غمارتين»، «راش»
 function certNeedVer(e) {
   // vr = آخر نسخة اتجرّبت عليها إعادة القراية (مرة واحدة لكل نسخة)
   return !!(e && (e.v || e.mk) && (e.vv || 0) < VEH_VER && (e.vr || 0) < VEH_VER);
@@ -706,7 +706,7 @@ async function sijilRunsFromOps(page) {
   return runs;
 }
 function sijilValuesFromRuns(runs) {
-  const want = { mk: /^المصنع$/, md: /^نوعالمركبة$/, co: /^لونالمركبة$/ };
+  const want = { mk: /^المصنع$/, md: /^نوعالمركبة$/, co: /^لونالمركبة$/, nm: /^اسمالمستأجر$/ };
   const isLabel = (r) => /:/.test(r.str);
   const out = {};
   for (const k of Object.keys(want)) {
@@ -729,7 +729,7 @@ function sijilValuesFromRuns(runs) {
 }
 
 async function extractVehicle(pdf, debugId) {
-  const out = { v: "", mk: "", md: "", co: "", rp: "" };
+  const out = { v: "", mk: "", md: "", co: "", rp: "", nm: "" };
   const page = await pdf.getPage(1);
   const content = await page.getTextContent();
   const items = content.items.filter((it) => it.str && it.str.trim());
@@ -749,6 +749,8 @@ async function extractVehicle(pdf, debugId) {
   if (lab.mk || lab.md || lab.co) {
     let fromOps = {};
     try { fromOps = sijilValuesFromRuns(await sijilRunsFromOps(page)); } catch (e) { fromOps = {}; }
+    // المستخدم الفعلي = «اسم المستأجر»
+    if (fromOps.nm && !/\?/.test(fromOps.nm)) out.nm = fromOps.nm;
     for (const k of ["mk", "md", "co"]) {
       if (fromOps[k] && !/\?/.test(fromOps[k])) { out[k] = /^none$/i.test(fromOps[k]) ? "" : fromOps[k]; continue; }
       const label = lab[k];
@@ -778,6 +780,7 @@ async function extractVehicle(pdf, debugId) {
     out.mk = F["المصنع"] || "";
     out.md = F["نوع الأصل (الطراز)"] || "";
     out.co = F["لون الأصل"] || "";
+    out.nm = String(F["اسم المستأجر"] || "").trim();   // المستخدم الفعلي
     if (!out.v) out.v = String(F["رقم الهيكل"] || "").replace(/\s+/g, "");
     // توثيق: رقم الشهادة = «رقم السند»
     if (!out.rp) out.rp = String(F["رقم السند"] || "").replace(/\s+/g, "");
@@ -1195,6 +1198,7 @@ async function fsGetDay(day) {
       rp: (f.rp && f.rp.stringValue) || "",
       ra: Number((f.ra && f.ra.integerValue) || 0),
       vv: Number((f.vv && f.vv.integerValue) || 0),
+      nm: (f.nm && f.nm.stringValue) || "",
       vr: Number((f.vr && f.vr.integerValue) || 0),
       // r: 1 = اتضافت للتقرير، 0 = مستنية تتضاف، -1 = قديمة (قبل الحقل ده -- بنعتبرها اتضافت)
       r: (f.r && f.r.integerValue != null) ? Number(f.r.integerValue) : -1
@@ -1223,6 +1227,7 @@ async function fsSaveDay(day, entries) {
       rp: { stringValue: e.rp || "" },
       ra: { integerValue: String(e.ra || 0) },
       vv: { integerValue: String(e.vv || 0) },
+      nm: { stringValue: e.nm || "" },
       vr: { integerValue: String(e.vr || 0) }
     } } };
   }
@@ -2223,7 +2228,7 @@ async function autoRunBody() {
       const rf = added ? 0 : (reportedBefore ? prev.r : (p && l ? 1 : 0));
       const vh = (r && r.veh) || {};
       const entry = { p, l, c, a: it.pendingRep ? prev.a : prev.a + 1, r: rf,
-        v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
+        v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", nm: vh.nm || prev.nm || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
         va: (prev.va || 0) + (r && r.vehTried ? 1 : 0),
         rp: vh.rp || prev.rp || "", ra: (prev.ra || 0) + (r && (r.rpTried || (r.vehTried && !it.prev)) ? 1 : 0),
         vv: (r && r.veh && (r.veh.v || r.veh.mk)) ? VEH_VER : (prev.vv || 0), vr: (r && r.verTried) ? VEH_VER : (prev.vr || 0) };
