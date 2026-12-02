@@ -2626,6 +2626,19 @@ app.post("/api/push/test", async (req, res) => {
   catch (e) { res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) }); }
 });
 
+// بيانات شهادات اليوم (لوحة/شركة/عربية/رقم الشهادة) للمشتركين: Worker الشهادات بيطلبها بالمفتاح السري
+// بدل ما التطبيق يقرا certMetaDay من Firestore مباشرة (قواعد Firestore بتسمح للأدمن بس)
+app.post("/api/certificates/day-meta", express.json({ limit: "20kb" }), async (req, res) => {
+  if (!SERVER_KEY || !keyEq(req.headers["x-server-key"] || "", SERVER_KEY)) return res.status(403).json({ ok: false, error: "forbidden" });
+  const days = ((req.body && req.body.days) || []).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d))).slice(0, 4);
+  if (!days.length) return res.status(400).json({ ok: false, error: "no_days" });
+  try {
+    const out = {};
+    for (const d of days) Object.assign(out, await fsGetDay(d));
+    res.json({ ok: true, m: out });
+  } catch (e) { res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+});
+
 app.post("/api/certificates/auto-run", async (req, res) => {
   if (!SERVER_KEY || !keyEq(req.headers["x-server-key"] || "", SERVER_KEY)) return res.status(403).json({ ok: false, error: "forbidden" });
   if (autoRunning) return res.json({ ok: true, skipped: "already running" });
