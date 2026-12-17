@@ -57,6 +57,8 @@ app.get("/", (req, res) => {
  * ================================================================= */
 
 const CERT_DOWNLOAD_BASE = "https://osos-certificates.ososapp.workers.dev";
+// الشهادات الخاصة: سيرفر منفصل وإيميل منفصل -- بيستخدم بس لما الطلب يقول src:"private"
+const PRIVATE_CERT_DOWNLOAD_BASE = "https://osos-private-certs.ososapp.workers.dev";
 const CERT_RESOLVE_MAX_IDS = 20; // سقف أمان لعدد الملفات في الطلب الواحد (كان 30 — قللناه)
 const CERT_RESOLVE_CONCURRENCY = 3; // كام ملف بيتفتح بالتوازي جوه نفس الطلب (كان 6 — قللناه عشان Render Free)
 
@@ -805,12 +807,12 @@ function withTimeout(promise, ms, fallbackValue) {
 }
 
 // authHeader: هيدر Authorization اللي جه من الموقع (Bearer توكن Firebase) — بنمرره زي ما هو للـ Worker
-async function resolveOnePlateRaw(id, mode, authHeader) {
+async function resolveOnePlateRaw(id, mode, authHeader, base) {
   const controller = new AbortController();
   const abortTimer = setTimeout(() => controller.abort(), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS);
   let pdf = null;
   try {
-    const res = await fetch(CERT_DOWNLOAD_BASE + "/api/certificates/" + encodeURIComponent(id) + "/download", {
+    const res = await fetch((base || CERT_DOWNLOAD_BASE) + "/api/certificates/" + encodeURIComponent(id) + "/download", {
       signal: controller.signal,
       headers: (authHeader && typeof authHeader === "object") ? authHeader : (authHeader ? { Authorization: authHeader } : {})
     });
@@ -858,9 +860,9 @@ async function resolveOnePlateRaw(id, mode, authHeader) {
 // طبقة حماية إضافية: حتى لو الـ fetch نجح بس استخراج النص نفسه علّق (ملف تالف مثلًا)،
 // بعد المهلة القصوى (نص عادي + OCR لو احتاج) بنعتبره فشل ونرجع null بدل ما نستنى للأبد
 // المهلة هنا لازم تستحمل وقت الـ OCR كمان (لو احتجناه) مش بس وقت التنزيل والنص العادي
-async function resolveOnePlate(id, mode, authHeader) {
+async function resolveOnePlate(id, mode, authHeader, base) {
   try {
-    return await withTimeout(resolveOnePlateRaw(id, mode, authHeader), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
+    return await withTimeout(resolveOnePlateRaw(id, mode, authHeader, base), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
   } catch (e) {
     return null;
   }
@@ -876,12 +878,15 @@ app.post("/api/certificates/resolve-plates", async (req, res) => {
 
     const mode = (req.body && typeof req.body.mode === "string") ? req.body.mode : "both";
     const authHeader = req.headers.authorization || "";
+    // src:"private" = الشهادات الخاصة (رابط ثابت، مش بياخد رابط من الطلب)
+    const isPrivate = !!(req.body && req.body.src === "private");
+    const base = isPrivate ? PRIVATE_CERT_DOWNLOAD_BASE : CERT_DOWNLOAD_BASE;
     const results = {};
     const lessors = {};
     const errors = {};
     await mapWithConcurrency(cleanIds, CERT_RESOLVE_CONCURRENCY, async (id) => {
       try {
-        const r = await resolveOnePlate(id, mode, authHeader);
+        const r = await resolveOnePlate(id, mode, authHeader, base);
         results[id] = r ? r.plate : null;
         lessors[id] = r ? r.lessor : null;
         if (r && r.error) errors[id] = r.error;
@@ -891,7 +896,7 @@ app.post("/api/certificates/resolve-plates", async (req, res) => {
     // تشخيص (بدون أي محتوى ملفات): عدد الملفات، هل جه توكن، كام لوحة اتقرت، وأسباب الفشل
     try {
       const okCount = cleanIds.filter((i) => results[i]).length;
-      console.log("[resolve] n=" + cleanIds.length + " mode=" + mode + " hasAuth=" + !!authHeader +
+      console.log("[resolve] n=" + cleanIds.length + " mode=" + mode + (isPrivate ? " src=private" : "") + " hasAuth=" + !!authHeader +
         " plates=" + okCount + " errors=" + JSON.stringify(errors).slice(0, 300));
     } catch (_) {}
     // lessors: { id: { name: "شركة ..." | null, cr: "4030206631" | null } | null }
