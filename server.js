@@ -2717,7 +2717,10 @@ async function privFsGetDay(day) {
   const out = {};
   for (const id of Object.keys(m)) {
     const f = ((m[id] || {}).mapValue || {}).fields || {};
-    out[id] = { p: (f.p && f.p.stringValue) || "", l: (f.l && f.l.stringValue) || "", a: Number((f.a && f.a.integerValue) || 0) };
+    const sv = (k) => (f[k] && f[k].stringValue) || "";
+    out[id] = { p: sv("p"), l: sv("l"), a: Number((f.a && f.a.integerValue) || 0),
+      v: sv("v"), mk: sv("mk"), md: sv("md"), co: sv("co"), nm: sv("nm"), rp: sv("rp"),
+      va: Number((f.va && f.va.integerValue) || 0) };
   }
   return out;
 }
@@ -2728,7 +2731,12 @@ async function privFsSaveDay(day, entries) {
   const fields = {};
   for (const id of ids) {
     const e = entries[id];
-    fields[id] = { mapValue: { fields: { p: { stringValue: e.p || "" }, l: { stringValue: e.l || "" }, a: { integerValue: String(e.a || 0) } } } };
+    fields[id] = { mapValue: { fields: {
+      p: { stringValue: e.p || "" }, l: { stringValue: e.l || "" }, a: { integerValue: String(e.a || 0) },
+      v: { stringValue: e.v || "" }, mk: { stringValue: e.mk || "" }, md: { stringValue: e.md || "" },
+      co: { stringValue: e.co || "" }, nm: { stringValue: e.nm || "" }, rp: { stringValue: e.rp || "" },
+      va: { integerValue: String(e.va || 0) }
+    } } };
   }
   const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
   const r = await fetch(PRIV_FS_BASE + day + "?" + mask, {
@@ -2754,7 +2762,9 @@ async function privAutoRunBody() {
   for (const d of Object.keys(days)) {
     for (const f of days[d]) {
       const e = state[d][f.id];
-      if (!e || ((!e.p || !e.l) && e.a < PRIV_AUTO_MAX_ATTEMPTS)) todo.push({ f, d, prev: e || null });
+      // زي الدرايفين: اللوحة + الشركة، وبيانات العربية للإكسيل (لحد محاولتين)
+      const needVeh = !!(e && !e.v && !e.mk && (e.va || 0) < AUTO_VEH_ATTEMPTS);
+      if (!e || ((!e.p || !e.l) && e.a < PRIV_AUTO_MAX_ATTEMPTS) || needVeh) todo.push({ f, d, prev: e || null });
     }
   }
   todo.sort((x, y) => (Date.parse(y.f.createdTime || "") || 0) - (Date.parse(x.f.createdTime || "") || 0));
@@ -2764,9 +2774,13 @@ async function privAutoRunBody() {
     if (Date.now() - t0 > PRIV_AUTO_BUDGET_MS) break;
     const chunk = todo.slice(i, i + CHUNK);
     const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
-      if (needsOpenName(it.f.name)) return await resolveOnePlate(it.f.id, "both", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
-      const rr = await resolveOnePlate(it.f.id, "lessor", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
-      return Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null });
+      const prev = it.prev || {};
+      const okPL = !!(prev.p && prev.l);
+      // اللوحة والشركة متقريين: نقرا بيانات العربية بس
+      if (okPL) return Object.assign({ plate: prev.p, lessor: { name: prev.l } }, (await resolveOnePlate(it.f.id, "veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: true });
+      if (needsOpenName(it.f.name)) return Object.assign({}, (await resolveOnePlate(it.f.id, "both+veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: true });
+      const rr = await resolveOnePlate(it.f.id, "lessor+veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
+      return Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null, vehTried: true });
     });
     const save = {};
     chunk.forEach((it, k) => {
@@ -2774,8 +2788,11 @@ async function privAutoRunBody() {
       const prev = it.prev || { p: "", l: "", a: 0 };
       const p = r.plate || prev.p || "";
       const l = (r.lessor && r.lessor.name) || prev.l || "";
+      const vh = r.veh || {};
       if (p) plates++;
-      (save[it.d] = save[it.d] || {})[it.f.id] = { p, l, a: prev.a + 1 };
+      (save[it.d] = save[it.d] || {})[it.f.id] = { p, l, a: (prev.p && prev.l) ? prev.a : prev.a + 1,
+        v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
+        nm: vh.nm || prev.nm || "", rp: vh.rp || prev.rp || "", va: (prev.va || 0) + (r.vehTried ? 1 : 0) };
       processed++;
     });
     for (const d of Object.keys(save)) await privFsSaveDay(d, save[d]);
