@@ -2690,6 +2690,124 @@ app.post("/api/certificates/auto-run", async (req, res) => {
   }
 });
 
+/* ============================================================
+   الشهادات الخاصة: استخراج تلقائي منفصل تمامًا عن الشهادات العادية
+   - Worker الشهادات الخاصة (Cron كل 5 دقايق) بينده POST /api/certificates/priv-auto-run بمفتاح PRIV_SERVER_KEY
+   - بيقرا من السيرفر الخاص بس، وبيحفظ في collection منفصلة privCertMetaDay
+   - مفيش تقارير يومية ولا إشعارات ولا أي حاجة من بتاعة الشهادات العادية
+   - لو PRIV_SERVER_KEY مش متضاف: الـ endpoints دي مقفولة تمامًا
+   ============================================================ */
+const PRIV_SERVER_KEY = process.env.PRIV_SERVER_KEY || "";
+const PRIV_FS_BASE = "https://firestore.googleapis.com/v1/projects/" + FS_PROJECT + "/databases/(default)/documents/privCertMetaDay/";
+const PRIV_AUTO_HOURS = 72;
+const PRIV_AUTO_BUDGET_MS = 4 * 60 * 1000;   // الجولة 4 دقايق بالكتير، والباقي يكمّل في اللي بعدها
+const PRIV_AUTO_MAX_ATTEMPTS = 3;
+let privAutoRunning = false;
+
+function privKeyOk(req) {
+  return !!PRIV_SERVER_KEY && keyEq(req.headers["x-server-key"] || "", PRIV_SERVER_KEY);
+}
+
+async function privFsGetDay(day) {
+  const r = await fetch(PRIV_FS_BASE + day, { headers: { Authorization: "Bearer " + (await gcpToken()) } });
+  if (r.status === 404) return {};
+  if (!r.ok) throw new Error("firestore get HTTP " + r.status);
+  const d = await r.json();
+  const m = (((d.fields || {}).m || {}).mapValue || {}).fields || {};
+  const out = {};
+  for (const id of Object.keys(m)) {
+    const f = ((m[id] || {}).mapValue || {}).fields || {};
+    out[id] = { p: (f.p && f.p.stringValue) || "", l: (f.l && f.l.stringValue) || "", a: Number((f.a && f.a.integerValue) || 0) };
+  }
+  return out;
+}
+
+async function privFsSaveDay(day, entries) {
+  const ids = Object.keys(entries);
+  if (!ids.length) return;
+  const fields = {};
+  for (const id of ids) {
+    const e = entries[id];
+    fields[id] = { mapValue: { fields: { p: { stringValue: e.p || "" }, l: { stringValue: e.l || "" }, a: { integerValue: String(e.a || 0) } } } };
+  }
+  const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
+  const r = await fetch(PRIV_FS_BASE + day + "?" + mask, {
+    method: "PATCH",
+    headers: { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: { m: { mapValue: { fields } } } })
+  });
+  if (!r.ok) throw new Error("firestore save HTTP " + r.status);
+}
+
+async function privAutoRunBody() {
+  const t0 = Date.now();
+  const hdr = { "X-Server-Key": PRIV_SERVER_KEY };
+  const lr = await fetch(PRIVATE_CERT_DOWNLOAD_BASE + "/api/certificates/recent?hours=" + PRIV_AUTO_HOURS + "&limit=5000", { headers: hdr });
+  const ld = await lr.json().catch(() => null);
+  if (!lr.ok || !ld || ld.ok === false) throw new Error("list failed: HTTP " + lr.status + " " + String((ld && ld.error) || ""));
+  const files = (Array.isArray(ld.files) ? ld.files : []).filter((f) => f && f.id && (needsOpenName(f.name) || /\.pdf$/i.test(String(f.name || ""))));
+  const days = {};
+  for (const f of files) { const d = dayOf(f); (days[d] = days[d] || []).push(f); }
+  const state = {};
+  for (const d of Object.keys(days)) state[d] = await privFsGetDay(d);
+  const todo = [];
+  for (const d of Object.keys(days)) {
+    for (const f of days[d]) {
+      const e = state[d][f.id];
+      if (!e || ((!e.p || !e.l) && e.a < PRIV_AUTO_MAX_ATTEMPTS)) todo.push({ f, d, prev: e || null });
+    }
+  }
+  todo.sort((x, y) => (Date.parse(y.f.createdTime || "") || 0) - (Date.parse(x.f.createdTime || "") || 0));
+  let processed = 0, plates = 0;
+  const CHUNK = AUTO_CONCURRENCY * 3;
+  for (let i = 0; i < todo.length; i += CHUNK) {
+    if (Date.now() - t0 > PRIV_AUTO_BUDGET_MS) break;
+    const chunk = todo.slice(i, i + CHUNK);
+    const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
+      if (needsOpenName(it.f.name)) return await resolveOnePlate(it.f.id, "both", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
+      const rr = await resolveOnePlate(it.f.id, "lessor", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
+      return Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null });
+    });
+    const save = {};
+    chunk.forEach((it, k) => {
+      const r = outs[k] || {};
+      const prev = it.prev || { p: "", l: "", a: 0 };
+      const p = r.plate || prev.p || "";
+      const l = (r.lessor && r.lessor.name) || prev.l || "";
+      if (p) plates++;
+      (save[it.d] = save[it.d] || {})[it.f.id] = { p, l, a: prev.a + 1 };
+      processed++;
+    });
+    for (const d of Object.keys(save)) await privFsSaveDay(d, save[d]);
+  }
+  const out = { listed: files.length, todo: todo.length, processed, left: Math.max(0, todo.length - processed), plates, ms: Date.now() - t0 };
+  console.log("[priv-auto-run] " + JSON.stringify(out));
+  return out;
+}
+
+app.post("/api/certificates/priv-auto-run", async (req, res) => {
+  if (!privKeyOk(req)) return res.status(403).json({ ok: false, error: "forbidden" });
+  if (privAutoRunning) return res.json({ ok: true, skipped: "already running" });
+  privAutoRunning = true;
+  try { res.json(Object.assign({ ok: true }, await privAutoRunBody())); }
+  catch (e) {
+    console.log("[priv-auto-run] error: " + String((e && e.message) || e).slice(0, 300));
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
+  } finally { privAutoRunning = false; }
+});
+
+// اللوحات اللي اتقرت تلقائي (للتطبيق، عن طريق Worker الشهادات الخاصة بالمفتاح)
+app.post("/api/certificates/priv-day-meta", express.json({ limit: "20kb" }), async (req, res) => {
+  if (!privKeyOk(req)) return res.status(403).json({ ok: false, error: "forbidden" });
+  const days = ((req.body && req.body.days) || []).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d))).slice(0, 4);
+  if (!days.length) return res.status(400).json({ ok: false, error: "no_days" });
+  try {
+    const out = {};
+    for (const d of days) Object.assign(out, await privFsGetDay(d));
+    res.json({ ok: true, m: out });
+  } catch (e) { res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
+});
+
 // تشخيص: افتح الرابط ده في المتصفح (حط id شهادة) وابعتلي الناتج لو أسماء الشركات مش طالعة
 // GET /api/certificates/debug-lessor?id=DRIVE_FILE_ID
 app.get("/api/certificates/debug-lessor", async (req, res) => {
