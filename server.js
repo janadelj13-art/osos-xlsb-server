@@ -807,17 +807,22 @@ function withTimeout(promise, ms, fallbackValue) {
 }
 
 // authHeader: هيدر Authorization اللي جه من الموقع (Bearer توكن Firebase) — بنمرره زي ما هو للـ Worker
-async function resolveOnePlateRaw(id, mode, authHeader, base) {
+async function resolveOnePlateRaw(id, mode, authHeader, srcBase) {
   const controller = new AbortController();
   const abortTimer = setTimeout(() => controller.abort(), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS);
   let pdf = null;
   try {
-    const res = await fetch((base || CERT_DOWNLOAD_BASE) + "/api/certificates/" + encodeURIComponent(id) + "/download", {
+    const res = await fetch((srcBase || CERT_DOWNLOAD_BASE) + "/api/certificates/" + encodeURIComponent(id) + "/download", {
       signal: controller.signal,
       headers: (authHeader && typeof authHeader === "object") ? authHeader : (authHeader ? { Authorization: authHeader } : {})
     });
     if (!res.ok) return { plate: null, lessor: null, error: "download HTTP " + res.status };
     const buf = await res.arrayBuffer();
+    // تشخيص الشهادات الخاصة بس (من غير أي محتوى): حجم الملف ونوعه
+    if (srcBase === PRIVATE_CERT_DOWNLOAD_BASE) {
+      const head = Buffer.from(buf.slice(0, 5)).toString("latin1").replace(/[^ -~]/g, "?");
+      if (head !== "%PDF-") return { plate: null, lessor: null, error: "not pdf: " + (res.headers.get("content-type") || "?") + " bytes=" + buf.byteLength };
+    }
     pdf = await getDocumentProxy(new Uint8Array(buf));
     const { text } = await extractText(pdf, { mergePages: true });
     // mode: "lessor" = أسماء الشركات بس | "plate" = أرقام اللوحات بس | غير كده = الاتنين
@@ -861,9 +866,14 @@ async function resolveOnePlateRaw(id, mode, authHeader, base) {
 // بعد المهلة القصوى (نص عادي + OCR لو احتاج) بنعتبره فشل ونرجع null بدل ما نستنى للأبد
 // المهلة هنا لازم تستحمل وقت الـ OCR كمان (لو احتجناه) مش بس وقت التنزيل والنص العادي
 async function resolveOnePlate(id, mode, authHeader, base) {
+  const isPriv = base === PRIVATE_CERT_DOWNLOAD_BASE;
   try {
-    return await withTimeout(resolveOnePlateRaw(id, mode, authHeader, base), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
+    const r = await withTimeout(resolveOnePlateRaw(id, mode, authHeader, base), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
+    if (isPriv && !r) return { plate: null, lessor: null, error: "timeout" };
+    return r;
   } catch (e) {
+    // الشهادات العادية زي ما هي (null). الخاصة بس بترجع سبب الفشل عشان نعرفه
+    if (isPriv) return { plate: null, lessor: null, error: "exception: " + String((e && e.message) || e).slice(0, 80) };
     return null;
   }
 }
