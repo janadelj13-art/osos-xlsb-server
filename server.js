@@ -2747,6 +2747,34 @@ async function privFsSaveDay(day, entries) {
   if (!r.ok) throw new Error("firestore save HTTP " + r.status);
 }
 
+// 18/12: إشعار «الشهادات الخاصة» -- للأدمن (isAdmin، نفس اللي بيفتحها في Worker الخاص) + الحسابين المحددين بس
+// PRIV_NOTIFY_EMAILS (اختياري) = الإيميلات مفصولة بفاصلة. PRIV_NOTIFY=0 يقفل الإشعار.
+const PRIV_NOTIFY_EMAILS = String(process.env.PRIV_NOTIFY_EMAILS || "عصام@osos.com,عتريس2@osos.com")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+async function privNotifyTokens() {
+  const out = await adminPushTokens();
+  const forms = [];
+  for (const e of PRIV_NOTIFY_EMAILS) for (const v of [e, e.toLowerCase(), e.normalize("NFC")]) if (!forms.includes(v)) forms.push(v);
+  if (forms.length) {
+    const docs = await fsRunQuery({
+      from: [{ collectionId: "users" }],
+      where: { fieldFilter: { field: { fieldPath: "email" }, op: "IN", value: { arrayValue: { values: forms.slice(0, 30).map((v) => ({ stringValue: v })) } } } }
+    });
+    for (const d of docs) out.push(...tokensOfDoc(d));
+  }
+  return out;
+}
+async function pushNewPrivCerts(n) {
+  if (!n || String(process.env.PRIV_NOTIFY || "1") === "0") return { sent: 0 };
+  const toks = await privNotifyTokens();
+  const r = await pushToDevices(toks, {
+    aps: { alert: { title: "🔒 الشهادات الخاصة", body: "نزلت " + n + " شهادة جديدة" }, sound: "default" },
+    tab: "cert"
+  });
+  console.log("[priv-notify] " + JSON.stringify(Object.assign({ n }, r)));
+  return r;
+}
+
 async function privAutoRunBody() {
   const t0 = Date.now();
   const hdr = { "X-Server-Key": PRIV_SERVER_KEY };
@@ -2768,7 +2796,7 @@ async function privAutoRunBody() {
     }
   }
   todo.sort((x, y) => (Date.parse(y.f.createdTime || "") || 0) - (Date.parse(x.f.createdTime || "") || 0));
-  let processed = 0, plates = 0;
+  let processed = 0, plates = 0, fresh = 0;
   const CHUNK = AUTO_CONCURRENCY * 3;
   for (let i = 0; i < todo.length; i += CHUNK) {
     if (Date.now() - t0 > PRIV_AUTO_BUDGET_MS) break;
@@ -2794,11 +2822,13 @@ async function privAutoRunBody() {
         v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
         nm: vh.nm || prev.nm || "", rp: vh.rp || prev.rp || "", va: (prev.va || 0) + (r.vehTried ? 1 : 0) };
       processed++;
+      if (!it.prev) fresh++;
     });
     for (const d of Object.keys(save)) await privFsSaveDay(d, save[d]);
   }
-  const out = { listed: files.length, todo: todo.length, processed, left: Math.max(0, todo.length - processed), plates, ms: Date.now() - t0 };
+  const out = { listed: files.length, todo: todo.length, processed, left: Math.max(0, todo.length - processed), plates, fresh, ms: Date.now() - t0 };
   console.log("[priv-auto-run] " + JSON.stringify(out));
+  try { if (fresh) await pushNewPrivCerts(fresh); } catch (e) { console.log("[priv-notify] error: " + String((e && e.message) || e).slice(0, 200)); }
   return out;
 }
 
