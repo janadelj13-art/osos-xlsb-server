@@ -57,6 +57,8 @@ app.get("/", (req, res) => {
  * ================================================================= */
 
 const CERT_DOWNLOAD_BASE = "https://osos-certificates.ososapp.workers.dev";
+// 20/12: الشهادات الخاصة (شهادات التثبيت) مخزّنة في Worker تاني -- لازم نحمّل منه هي
+const PRIV_DOWNLOAD_BASE = "https://osos-private-certs.ososapp.workers.dev";
 const CERT_RESOLVE_MAX_IDS = 20; // سقف أمان لعدد الملفات في الطلب الواحد (كان 30 — قللناه)
 const CERT_RESOLVE_CONCURRENCY = 3; // كام ملف بيتفتح بالتوازي جوه نفس الطلب (كان 6 — قللناه عشان Render Free)
 
@@ -823,12 +825,12 @@ function withTimeout(promise, ms, fallbackValue) {
 }
 
 // authHeader: هيدر Authorization اللي جه من الموقع (Bearer توكن Firebase) — بنمرره زي ما هو للـ Worker
-async function resolveOnePlateRaw(id, mode, authHeader) {
+async function resolveOnePlateRaw(id, mode, authHeader, dlBase) {
   const controller = new AbortController();
   const abortTimer = setTimeout(() => controller.abort(), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS);
   let pdf = null;
   try {
-    const res = await fetch(CERT_DOWNLOAD_BASE + "/api/certificates/" + encodeURIComponent(id) + "/download", {
+    const res = await fetch((dlBase || CERT_DOWNLOAD_BASE) + "/api/certificates/" + encodeURIComponent(id) + "/download", {
       signal: controller.signal,
       headers: (authHeader && typeof authHeader === "object") ? authHeader : (authHeader ? { Authorization: authHeader } : {})
     });
@@ -878,9 +880,9 @@ async function resolveOnePlateRaw(id, mode, authHeader) {
 // طبقة حماية إضافية: حتى لو الـ fetch نجح بس استخراج النص نفسه علّق (ملف تالف مثلًا)،
 // بعد المهلة القصوى (نص عادي + OCR لو احتاج) بنعتبره فشل ونرجع null بدل ما نستنى للأبد
 // المهلة هنا لازم تستحمل وقت الـ OCR كمان (لو احتجناه) مش بس وقت التنزيل والنص العادي
-async function resolveOnePlate(id, mode, authHeader) {
+async function resolveOnePlate(id, mode, authHeader, dlBase) {
   try {
-    return await withTimeout(resolveOnePlateRaw(id, mode, authHeader), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
+    return await withTimeout(resolveOnePlateRaw(id, mode, authHeader, dlBase), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
   } catch (e) {
     return null;
   }
@@ -895,13 +897,14 @@ app.post("/api/certificates/resolve-plates", async (req, res) => {
     if (!cleanIds.length) return res.status(400).json({ ok: false, error: "لا يوجد ids" });
 
     const mode = (req.body && typeof req.body.mode === "string") ? req.body.mode : "both";
+    const dlBase = (req.body && req.body.src === "private") ? PRIV_DOWNLOAD_BASE : CERT_DOWNLOAD_BASE;
     const authHeader = req.headers.authorization || "";
     const results = {};
     const lessors = {};
     const errors = {};
     await mapWithConcurrency(cleanIds, CERT_RESOLVE_CONCURRENCY, async (id) => {
       try {
-        const r = await resolveOnePlate(id, mode, authHeader);
+        const r = await resolveOnePlate(id, mode, authHeader, dlBase);
         results[id] = r ? r.plate : null;
         lessors[id] = r ? r.lessor : null;
         if (r && r.error) errors[id] = r.error;
