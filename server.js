@@ -682,9 +682,6 @@ async function ocrValueBand(page, x0, x1, yMid, debugId) {
 // نسخة قراية بيانات العربية: 2 = سجل بيتقري من أوامر الرسم (تويوتا/كورولا/ابيض كاملين).
 // الشهادات اللي اتقرت بالنسخة القديمة بتتقري تاني مرة واحدة.
 const VEH_VER = 4;   // 4 = + اسم المستأجر (المستخدم الفعلي).    // 3 = + حروف ناقصة (غ/ش/ث/ي): «بكب غمارتين»، «راش»
-// نسخة قراية اللوحة: نرفعها لما نحسّن قراية اللوحة عشان الشهادات اللي لوحتها طلعت فاضية
-// تتقرا تاني مرة واحدة حتى لو عدّت عدد المحاولات (a>=3). 2 = قالب REPO-290 (سجل 17-12)
-const PLATE_VER = 2;
 function certNeedVer(e) {
   // vr = آخر نسخة اتجرّبت عليها إعادة القراية (مرة واحدة لكل نسخة)
   return !!(e && (e.v || e.mk) && (e.vv || 0) < VEH_VER && (e.vr || 0) < VEH_VER);
@@ -1171,7 +1168,7 @@ const AUTO_FLUSH_MS = 30000;    // كل 30 ثانية: اللي اتقرا يت�
 // كام شهادة بتتفتح في نفس الوقت في الجولة التلقائية (كانت 3 -> 120 شهادة بتاخد دقيقة ونص).
 // الافتراضي 12 (محتاج --cpu 2 --memory 2Gi). ممكن تتغير من المتغير AUTO_CONCURRENCY من غير رفع كود.
 const AUTO_CONCURRENCY = Math.max(1, Math.min(32, Number(process.env.AUTO_CONCURRENCY || 12)));
-const AUTO_MAX_ATTEMPTS = 3;
+const AUTO_MAX_ATTEMPTS = 8;   // 20/12: كان 3 -- رفعناه عشان الشهادات اللي فشلت بالقارئ القديم تتقرا تاني بالجديد (من غير ما نضيف خانة جديدة تكبّر المستند)
 const AUTO_VEH_ATTEMPTS = 2;    // محاولات قراية بيانات العربية (الهيكل/المصنع/الطراز/اللون) للشهادة
 let autoRunning = false;
 let gcpTok = { v: "", exp: 0 };
@@ -1223,7 +1220,6 @@ async function fsGetDay(day) {
       vv: Number((f.vv && f.vv.integerValue) || 0),
       nm: (f.nm && f.nm.stringValue) || "",
       vr: Number((f.vr && f.vr.integerValue) || 0),
-      pr: Number((f.pr && f.pr.integerValue) || 0),
       // r: 1 = اتضافت للتقرير، 0 = مستنية تتضاف، -1 = قديمة (قبل الحقل ده -- بنعتبرها اتضافت)
       r: (f.r && f.r.integerValue != null) ? Number(f.r.integerValue) : -1
     };
@@ -1252,8 +1248,7 @@ async function fsSaveDay(day, entries) {
       ra: { integerValue: String(e.ra || 0) },
       vv: { integerValue: String(e.vv || 0) },
       nm: { stringValue: e.nm || "" },
-      vr: { integerValue: String(e.vr || 0) },
-      pr: { integerValue: String(e.pr || 0) }
+      vr: { integerValue: String(e.vr || 0) }
     } } };
   }
   const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
@@ -2189,7 +2184,7 @@ async function autoRunBody() {
       const needVer = certNeedVer(e);
       // pri 0 = شهادة جديدة / لوحة أو شركة ناقصة / مستنية التقرير (دي اللي التقارير اليومية مستنياها)
       // pri 1 = إعادة قراية بيانات العربية/رقم الشهادة/الاسم بس (للإكسيل) -> بعدهم، ومابتأخرش التقارير
-      const pri0 = !e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep || (!e.p && (e.pr || 0) < PLATE_VER);
+      const pri0 = !e || ((!e.p || !e.l) && e.a < AUTO_MAX_ATTEMPTS) || (!e.p && fp) || pendingRep;
       if (pri0 || needVeh || needRp || needVer) todo.push({ f, d, prev: e || null, fp, pendingRep, pri: pri0 ? 0 : 1 });
     }
   }
@@ -2271,8 +2266,7 @@ async function autoRunBody() {
         v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", nm: vh.nm || prev.nm || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
         va: (prev.va || 0) + (r && r.vehTried ? 1 : 0),
         rp: vh.rp || prev.rp || "", ra: (prev.ra || 0) + (r && (r.rpTried || (r.vehTried && !it.prev)) ? 1 : 0),
-        vv: (r && r.veh && (r.veh.v || r.veh.mk)) ? VEH_VER : (prev.vv || 0), vr: (r && r.verTried) ? VEH_VER : (prev.vr || 0),
-        pr: PLATE_VER };
+        vv: (r && r.veh && (r.veh.v || r.veh.mk)) ? VEH_VER : (prev.vv || 0), vr: (r && r.verTried) ? VEH_VER : (prev.vr || 0) };
       (save[it.d] = save[it.d] || {})[it.f.id] = entry;
       if (added) repIds.push({ d: it.d, id: it.f.id, e: entry });
       processed++;
