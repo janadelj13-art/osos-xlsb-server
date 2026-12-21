@@ -1662,7 +1662,9 @@ async function recentReportPlateKeys() {
   return have;
 }
 
-async function createAutoReports(byCompany) {
+// 21/12 (جان): certAtByCo = الشركة -> وقت نزول أقدم شهادة في الإضافة دي (ms). التطبيق بيعدّ الـ 24 ساعة منه
+// (مش من وقت عمل التقرير) عشان التقرير اليومي يختفي مع شهاداته في نفس الميعاد.
+async function createAutoReports(byCompany, certAtByCo) {
   const cosIn = Object.keys(byCompany);
   if (!cosIn.length) return { reports: 0, handled: true };
   // نشيل اللوحات اللي اتكتبت قبل كده (نسخة تانية من نفس الشهادة «(1).pdf» أو اترفعت تاني)
@@ -1712,6 +1714,8 @@ async function createAutoReports(byCompany) {
       pushPending: { booleanValue: true },   // الإشعار بيطلع بعد ما السيرفر يخلّص كل الشهادات (pushPendingReports)
       createdAt: { timestampValue: new Date().toISOString() }
     };
+    const ca = certAtByCo && Number(certAtByCo[co]);
+    if (ca && isFinite(ca) && ca > 1e12 && ca <= Date.now()) fields.certAt = { integerValue: String(Math.round(ca)) };
     const r = await fetch(FS_DOCS + "/announcements/" + id + "?currentDocument.exists=false", {
       method: "PATCH",
       headers: { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" },
@@ -2224,14 +2228,15 @@ async function autoRunBody() {
   let processed = 0, plates = 0, lessors = 0, fresh = 0, freshHidden = 0;
   let repAdd = {};     // الشركة -> لوحات جديدة للتقرير اليومي (من آخر إضافة)
   let repIds = [];     // الشهادات اللي في repAdd: [{ d, id, e }] -> بعد ما تتضاف بنعلّمها r=1
+  let repAt = {};      // الشركة -> وقت نزول أقدم شهادة في repAdd
   const reportsOut = [];
   let lastFlush = Date.now();
   async function flushReports() {
     if (!Object.keys(repAdd).length) return;
-    const add = repAdd, ids = repIds;
-    repAdd = {}; repIds = [];
+    const add = repAdd, ids = repIds, at = repAt;
+    repAdd = {}; repIds = []; repAt = {};
     let rr = null;
-    try { rr = await createAutoReports(add); } catch (e) { rr = { error: String((e && e.message) || e).slice(0, 200) }; }
+    try { rr = await createAutoReports(add, at); } catch (e) { rr = { error: String((e && e.message) || e).slice(0, 200) }; }
     reportsOut.push(rr);
     if (rr && (rr.reports || rr.handled)) {
       const byDay = {};
@@ -2285,7 +2290,11 @@ async function autoRunBody() {
       let added = false;
       if (AUTO_REPORTS && p && l && !reportedBefore && fAge <= AUTO_REPORT_MAX_AGE_MS) {
         const co = reportCompanyOf(l);
-        if (co) { (repAdd[co] = repAdd[co] || []).push(p); added = true; }
+        if (co) {
+          (repAdd[co] = repAdd[co] || []).push(p); added = true;
+          const ft = Date.parse(it.f.createdTime || it.f.modifiedTime || "");
+          if (isFinite(ft) && (!repAt[co] || ft < repAt[co])) repAt[co] = ft;
+        }
       }
       // r: 0 = مستنية تتضاف (بتتعلّم 1 بعد ما التقرير يتحفظ)، غير كده 1 (خلصت أو مش هتدخل تقرير)
       const rf = added ? 0 : (reportedBefore ? prev.r : (p && l ? 1 : 0));
