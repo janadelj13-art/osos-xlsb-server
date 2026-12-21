@@ -2183,6 +2183,48 @@ async function autoRunOnce() {
   try { return await autoRunBody(); } finally { await autoUnlock(); }
 }
 
+// 21/12: التقارير التلقائية اللي اتعملت قبل خانة certAt (أو اتعملت من غيرها) -> نكمّلها من أوقات نزول شهاداتها
+// (من نفس قايمة آخر 72 ساعة وبيانات الأيام اللي الجولة جابتها أصلًا). بيلمس التقارير اللي لسه في أول 24 ساعة بس.
+async function backfillReportCertAt(files, state) {
+  const since = Date.now() - AUTO_REPORT_MAX_AGE_MS - 3600 * 1000;
+  const byPlate = new Map();
+  for (const f of files) {
+    const e = (state[dayOf(f)] || {})[f.id];
+    if (!e || !e.p) continue;
+    const t = Date.parse(f.createdTime || f.modifiedTime || "");
+    if (!isFinite(t)) continue;
+    const k = plateKeyLoose(e.p) || String(e.p).replace(/\s+/g, "");
+    if (!byPlate.has(k) || t < byPlate.get(k)) byPlate.set(k, t);
+  }
+  if (!byPlate.size) return 0;
+  const docs = await fsRunQuery({
+    from: [{ collectionId: "announcements" }],
+    where: { fieldFilter: { field: { fieldPath: "report" }, op: "EQUAL", value: { booleanValue: true } } }
+  });
+  let n = 0;
+  for (const d of docs) {
+    if (fv(d, "auto") !== true || fv(d, "certAt")) continue;
+    const idN = Number(fv(d, "id"));
+    if (!(isFinite(idN) && idN > 1e12) || idN < since) continue;
+    let ca = 0;
+    String(fv(d, "text") || "").split(/\r?\n/).forEach((l) => {
+      const k = plateKeyLoose(l.trim()); const t = k ? byPlate.get(k) : 0;
+      if (t && (!ca || t < ca)) ca = t;
+    });
+    if (!ca || ca >= idN) continue;
+    const docId = String(d.name || "").split("/").pop();
+    if (!docId) continue;
+    const r = await fetch(FS_DOCS + "/announcements/" + encodeURIComponent(docId) + "?updateMask.fieldPaths=certAt&currentDocument.exists=true", {
+      method: "PATCH",
+      headers: { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: { certAt: { integerValue: String(Math.round(ca)) } } })
+    });
+    if (r.ok) n++;
+  }
+  if (n) console.log("[auto-report] certAt backfilled: " + n);
+  return n;
+}
+
 async function autoRunBody() {
   const t0 = Date.now();
   const serverHdr = { "X-Server-Key": SERVER_KEY };
@@ -2198,6 +2240,7 @@ async function autoRunBody() {
   for (const f of files) { const d = dayOf(f); (days[d] = days[d] || []).push(f); }
   const state = {};
   for (const d of Object.keys(days)) state[d] = await fsGetDay(d);
+  if (AUTO_REPORTS) { try { await backfillReportCertAt(files, state); } catch (e) { console.log("[auto-report] certAt backfill error: " + String((e && e.message) || e).slice(0, 150)); } }
 
   const todo = [];
   for (const d of Object.keys(days)) {
