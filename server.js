@@ -1205,57 +1205,70 @@ async function fsGetDay(day) {
   const m = (((d.fields || {}).m || {}).mapValue || {}).fields || {};
   const out = {};
   for (const id of Object.keys(m)) {
-    const f = ((m[id] || {}).mapValue || {}).fields || {};
+    const cell = m[id] || {};
+    // 21/12: الشكل الجديد = بيانات الشهادة كلها في string واحد (JSON) بدل 15 خانة متفهرسة.
+    // بنقرا الاتنين عشان الشهادات القديمة اللي لسه بالشكل القديم تفضل تطلع صح.
+    if (typeof cell.stringValue === "string") {
+      out[id] = metaExpand(cell.stringValue);
+      continue;
+    }
+    const f = (cell.mapValue || {}).fields || {};
     out[id] = {
       p: (f.p && f.p.stringValue) || "",
       l: (f.l && f.l.stringValue) || "",
       c: (f.c && f.c.stringValue) || "",
       a: Number((f.a && f.a.integerValue) || 0),
-      // بيانات العربية للإكسل (الهيكل / المصنع / الطراز / اللون) + عدد محاولات قرايتها
       v: (f.v && f.v.stringValue) || "",
       mk: (f.mk && f.mk.stringValue) || "",
       md: (f.md && f.md.stringValue) || "",
       co: (f.co && f.co.stringValue) || "",
       va: Number((f.va && f.va.integerValue) || 0),
-      // رقم الشهادة (REPO / رقم السند) + عدد محاولات قرايته
       rp: (f.rp && f.rp.stringValue) || "",
       ra: Number((f.ra && f.ra.integerValue) || 0),
       vv: Number((f.vv && f.vv.integerValue) || 0),
       nm: (f.nm && f.nm.stringValue) || "",
       vr: Number((f.vr && f.vr.integerValue) || 0),
-      // r: 1 = اتضافت للتقرير، 0 = مستنية تتضاف، -1 = قديمة (قبل الحقل ده -- بنعتبرها اتضافت)
       r: (f.r && f.r.integerValue != null) ? Number(f.r.integerValue) : -1
     };
   }
   return out;
 }
 
+// بيانات شهادة واحدة <-> string (JSON). بنسيب الفاضي بره عشان نصغّر الحجم.
+const META_KEYS = ["p","l","c","a","v","mk","md","co","va","rp","ra","vv","nm","vr","r"];
+function metaExpand(str) {
+  let o = {};
+  try { o = JSON.parse(str) || {}; } catch (e) { o = {}; }
+  return {
+    p: o.p || "", l: o.l || "", c: o.c || "", a: Number(o.a || 0),
+    v: o.v || "", mk: o.mk || "", md: o.md || "", co: o.co || "", va: Number(o.va || 0),
+    rp: o.rp || "", ra: Number(o.ra || 0), vv: Number(o.vv || 0), nm: o.nm || "",
+    vr: Number(o.vr || 0), r: (o.r == null ? -1 : Number(o.r))
+  };
+}
+function metaCompact(e) {
+  const o = {};
+  for (const k of META_KEYS) {
+    const v = e[k];
+    if (k === "r") { if (v != null && v !== -1) o.r = v; continue; }
+    if (typeof v === "number") { if (v) o[k] = v; }
+    else if (v) o[k] = v;
+  }
+  return JSON.stringify(o);
+}
+
 async function fsSaveDay(day, entries) {
   const ids = Object.keys(entries);
   if (!ids.length) return;
+  // 21/12: بنخزّن بيانات كل شهادة في string واحد (JSON) بدل 15 خانة متفهرسة.
+  // ده بيقلّل عدد الفهارس ~15 ضعف، فمستند اليوم مهما كبر مابيعداش سقف الفهرسة (40 ألف)
+  // اللي كان بيوقف الحفظ («too many index entries»). بنقرا اليوم كله ونمرج الجديد ونكتبه
+  // كله تاني بالشكل المضغوط -- عشان الشهادات القديمة بالشكل القديم تتحوّل كمان وتفك الزحمة.
+  const merged = await fsGetDay(day);
+  for (const id of ids) merged[id] = entries[id];
   const fields = {};
-  for (const id of ids) {
-    const e = entries[id];
-    fields[id] = { mapValue: { fields: {
-      p: { stringValue: e.p || "" },
-      l: { stringValue: e.l || "" },
-      c: { stringValue: e.c || "" },
-      a: { integerValue: String(e.a || 0) },
-      r: { integerValue: String(e.r == null ? -1 : e.r) },
-      v: { stringValue: e.v || "" },
-      mk: { stringValue: e.mk || "" },
-      md: { stringValue: e.md || "" },
-      co: { stringValue: e.co || "" },
-      va: { integerValue: String(e.va || 0) },
-      rp: { stringValue: e.rp || "" },
-      ra: { integerValue: String(e.ra || 0) },
-      vv: { integerValue: String(e.vv || 0) },
-      nm: { stringValue: e.nm || "" },
-      vr: { integerValue: String(e.vr || 0) }
-    } } };
-  }
-  const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
-  const r = await fetch(FS_BASE + day + "?" + mask, {
+  for (const id of Object.keys(merged)) fields[id] = { stringValue: metaCompact(merged[id]) };
+  const r = await fetch(FS_BASE + day + "?updateMask.fieldPaths=m", {
     method: "PATCH",
     headers: { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" },
     body: JSON.stringify({ fields: { m: { mapValue: { fields } } } })
