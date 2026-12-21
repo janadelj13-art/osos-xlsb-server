@@ -57,8 +57,8 @@ app.get("/", (req, res) => {
  * ================================================================= */
 
 const CERT_DOWNLOAD_BASE = "https://osos-certificates.ososapp.workers.dev";
-// 20/12: الشهادات الخاصة (شهادات التثبيت) مخزّنة في Worker تاني -- لازم نحمّل منه هي
-const PRIV_DOWNLOAD_BASE = "https://osos-private-certs.ososapp.workers.dev";
+// الشهادات الخاصة: سيرفر منفصل وإيميل منفصل -- بيستخدم بس لما الطلب يقول src:"private"
+const PRIVATE_CERT_DOWNLOAD_BASE = "https://osos-private-certs.ososapp.workers.dev";
 const CERT_RESOLVE_MAX_IDS = 20; // سقف أمان لعدد الملفات في الطلب الواحد (كان 30 — قللناه)
 const CERT_RESOLVE_CONCURRENCY = 3; // كام ملف بيتفتح بالتوازي جوه نفس الطلب (كان 6 — قللناه عشان Render Free)
 
@@ -825,17 +825,22 @@ function withTimeout(promise, ms, fallbackValue) {
 }
 
 // authHeader: هيدر Authorization اللي جه من الموقع (Bearer توكن Firebase) — بنمرره زي ما هو للـ Worker
-async function resolveOnePlateRaw(id, mode, authHeader, dlBase) {
+async function resolveOnePlateRaw(id, mode, authHeader, srcBase) {
   const controller = new AbortController();
   const abortTimer = setTimeout(() => controller.abort(), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS);
   let pdf = null;
   try {
-    const res = await fetch((dlBase || CERT_DOWNLOAD_BASE) + "/api/certificates/" + encodeURIComponent(id) + "/download", {
+    const res = await fetch((srcBase || CERT_DOWNLOAD_BASE) + "/api/certificates/" + encodeURIComponent(id) + "/download", {
       signal: controller.signal,
       headers: (authHeader && typeof authHeader === "object") ? authHeader : (authHeader ? { Authorization: authHeader } : {})
     });
     if (!res.ok) return { plate: null, lessor: null, error: "download HTTP " + res.status };
     const buf = await res.arrayBuffer();
+    // تشخيص الشهادات الخاصة بس (من غير أي محتوى): حجم الملف ونوعه
+    if (srcBase === PRIVATE_CERT_DOWNLOAD_BASE) {
+      const head = Buffer.from(buf.slice(0, 5)).toString("latin1").replace(/[^ -~]/g, "?");
+      if (head !== "%PDF-") return { plate: null, lessor: null, error: "not pdf: " + (res.headers.get("content-type") || "?") + " bytes=" + buf.byteLength };
+    }
     pdf = await getDocumentProxy(new Uint8Array(buf));
     const { text } = await extractText(pdf, { mergePages: true });
     // mode: "lessor" = أسماء الشركات بس | "plate" = أرقام اللوحات بس | غير كده = الاتنين
@@ -880,10 +885,15 @@ async function resolveOnePlateRaw(id, mode, authHeader, dlBase) {
 // طبقة حماية إضافية: حتى لو الـ fetch نجح بس استخراج النص نفسه علّق (ملف تالف مثلًا)،
 // بعد المهلة القصوى (نص عادي + OCR لو احتاج) بنعتبره فشل ونرجع null بدل ما نستنى للأبد
 // المهلة هنا لازم تستحمل وقت الـ OCR كمان (لو احتجناه) مش بس وقت التنزيل والنص العادي
-async function resolveOnePlate(id, mode, authHeader, dlBase) {
+async function resolveOnePlate(id, mode, authHeader, base) {
+  const isPriv = base === PRIVATE_CERT_DOWNLOAD_BASE;
   try {
-    return await withTimeout(resolveOnePlateRaw(id, mode, authHeader, dlBase), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
+    const r = await withTimeout(resolveOnePlateRaw(id, mode, authHeader, base), CERT_RESOLVE_PER_ITEM_TIMEOUT_MS + OCR_TIMEOUT_MS * 2, null);
+    if (isPriv && !r) return { plate: null, lessor: null, error: "timeout" };
+    return r;
   } catch (e) {
+    // الشهادات العادية زي ما هي (null). الخاصة بس بترجع سبب الفشل عشان نعرفه
+    if (isPriv) return { plate: null, lessor: null, error: "exception: " + String((e && e.message) || e).slice(0, 80) };
     return null;
   }
 }
@@ -897,14 +907,16 @@ app.post("/api/certificates/resolve-plates", async (req, res) => {
     if (!cleanIds.length) return res.status(400).json({ ok: false, error: "لا يوجد ids" });
 
     const mode = (req.body && typeof req.body.mode === "string") ? req.body.mode : "both";
-    const dlBase = (req.body && req.body.src === "private") ? PRIV_DOWNLOAD_BASE : CERT_DOWNLOAD_BASE;
     const authHeader = req.headers.authorization || "";
+    // src:"private" = الشهادات الخاصة (رابط ثابت، مش بياخد رابط من الطلب)
+    const isPrivate = !!(req.body && req.body.src === "private");
+    const base = isPrivate ? PRIVATE_CERT_DOWNLOAD_BASE : CERT_DOWNLOAD_BASE;
     const results = {};
     const lessors = {};
     const errors = {};
     await mapWithConcurrency(cleanIds, CERT_RESOLVE_CONCURRENCY, async (id) => {
       try {
-        const r = await resolveOnePlate(id, mode, authHeader, dlBase);
+        const r = await resolveOnePlate(id, mode, authHeader, base);
         results[id] = r ? r.plate : null;
         lessors[id] = r ? r.lessor : null;
         if (r && r.error) errors[id] = r.error;
@@ -914,7 +926,7 @@ app.post("/api/certificates/resolve-plates", async (req, res) => {
     // تشخيص (بدون أي محتوى ملفات): عدد الملفات، هل جه توكن، كام لوحة اتقرت، وأسباب الفشل
     try {
       const okCount = cleanIds.filter((i) => results[i]).length;
-      console.log("[resolve] n=" + cleanIds.length + " mode=" + mode + " hasAuth=" + !!authHeader +
+      console.log("[resolve] n=" + cleanIds.length + " mode=" + mode + (isPrivate ? " src=private" : "") + " hasAuth=" + !!authHeader +
         " plates=" + okCount + " errors=" + JSON.stringify(errors).slice(0, 300));
     } catch (_) {}
     // lessors: { id: { name: "شركة ..." | null, cr: "4030206631" | null } | null }
@@ -1171,7 +1183,7 @@ const AUTO_FLUSH_MS = 30000;    // كل 30 ثانية: اللي اتقرا يت�
 // كام شهادة بتتفتح في نفس الوقت في الجولة التلقائية (كانت 3 -> 120 شهادة بتاخد دقيقة ونص).
 // الافتراضي 12 (محتاج --cpu 2 --memory 2Gi). ممكن تتغير من المتغير AUTO_CONCURRENCY من غير رفع كود.
 const AUTO_CONCURRENCY = Math.max(1, Math.min(32, Number(process.env.AUTO_CONCURRENCY || 12)));
-const AUTO_MAX_ATTEMPTS = 8;   // 20/12: كان 3 -- رفعناه عشان الشهادات اللي فشلت بالقارئ القديم تتقرا تاني بالجديد (من غير ما نضيف خانة جديدة تكبّر المستند)
+const AUTO_MAX_ATTEMPTS = 8;   // 20/12: كان 3 -- الشهادات اللي فشلت بالقارئ القديم تتقرا تاني بالجديد
 const AUTO_VEH_ATTEMPTS = 2;    // محاولات قراية بيانات العربية (الهيكل/المصنع/الطراز/اللون) للشهادة
 let autoRunning = false;
 let gcpTok = { v: "", exp: 0 };
@@ -2709,6 +2721,171 @@ app.post("/api/certificates/auto-run", async (req, res) => {
   } finally {
     autoRunning = false;
   }
+});
+
+/* ============================================================
+   الشهادات الخاصة: استخراج تلقائي منفصل تمامًا عن الشهادات العادية
+   - Worker الشهادات الخاصة (Cron كل 5 دقايق) بينده POST /api/certificates/priv-auto-run بمفتاح PRIV_SERVER_KEY
+   - بيقرا من السيرفر الخاص بس، وبيحفظ في collection منفصلة privCertMetaDay
+   - مفيش تقارير يومية ولا إشعارات ولا أي حاجة من بتاعة الشهادات العادية
+   - لو PRIV_SERVER_KEY مش متضاف: الـ endpoints دي مقفولة تمامًا
+   ============================================================ */
+const PRIV_SERVER_KEY = process.env.PRIV_SERVER_KEY || "";
+const PRIV_FS_BASE = "https://firestore.googleapis.com/v1/projects/" + FS_PROJECT + "/databases/(default)/documents/privCertMetaDay/";
+const PRIV_AUTO_HOURS = 72;
+const PRIV_AUTO_BUDGET_MS = 4 * 60 * 1000;   // الجولة 4 دقايق بالكتير، والباقي يكمّل في اللي بعدها
+const PRIV_AUTO_MAX_ATTEMPTS = 8;   // 21/12: كان 3 -- عشان الـ20 اللي فشلوا يتقروا تاني بالقارئ الجديد
+let privAutoRunning = false;
+
+function privKeyOk(req) {
+  return !!PRIV_SERVER_KEY && keyEq(req.headers["x-server-key"] || "", PRIV_SERVER_KEY);
+}
+
+async function privFsGetDay(day) {
+  const r = await fetch(PRIV_FS_BASE + day, { headers: { Authorization: "Bearer " + (await gcpToken()) } });
+  if (r.status === 404) return {};
+  if (!r.ok) throw new Error("firestore get HTTP " + r.status);
+  const d = await r.json();
+  const m = (((d.fields || {}).m || {}).mapValue || {}).fields || {};
+  const out = {};
+  for (const id of Object.keys(m)) {
+    const f = ((m[id] || {}).mapValue || {}).fields || {};
+    const sv = (k) => (f[k] && f[k].stringValue) || "";
+    out[id] = { p: sv("p"), l: sv("l"), a: Number((f.a && f.a.integerValue) || 0),
+      v: sv("v"), mk: sv("mk"), md: sv("md"), co: sv("co"), nm: sv("nm"), rp: sv("rp"),
+      va: Number((f.va && f.va.integerValue) || 0) };
+  }
+  return out;
+}
+
+async function privFsSaveDay(day, entries) {
+  const ids = Object.keys(entries);
+  if (!ids.length) return;
+  const fields = {};
+  for (const id of ids) {
+    const e = entries[id];
+    fields[id] = { mapValue: { fields: {
+      p: { stringValue: e.p || "" }, l: { stringValue: e.l || "" }, a: { integerValue: String(e.a || 0) },
+      v: { stringValue: e.v || "" }, mk: { stringValue: e.mk || "" }, md: { stringValue: e.md || "" },
+      co: { stringValue: e.co || "" }, nm: { stringValue: e.nm || "" }, rp: { stringValue: e.rp || "" },
+      va: { integerValue: String(e.va || 0) }
+    } } };
+  }
+  const mask = ids.map((id) => "updateMask.fieldPaths=" + encodeURIComponent("m.`" + id.replace(/`/g, "") + "`")).join("&");
+  const r = await fetch(PRIV_FS_BASE + day + "?" + mask, {
+    method: "PATCH",
+    headers: { Authorization: "Bearer " + (await gcpToken()), "Content-Type": "application/json" },
+    body: JSON.stringify({ fields: { m: { mapValue: { fields } } } })
+  });
+  if (!r.ok) throw new Error("firestore save HTTP " + r.status);
+}
+
+// 18/12: إشعار «الشهادات الخاصة» -- للأدمن (isAdmin، نفس اللي بيفتحها في Worker الخاص) + الحسابين المحددين بس
+// PRIV_NOTIFY_EMAILS (اختياري) = الإيميلات مفصولة بفاصلة. PRIV_NOTIFY=0 يقفل الإشعار.
+const PRIV_NOTIFY_EMAILS = String(process.env.PRIV_NOTIFY_EMAILS || "عصام@osos.com,عتريس2@osos.com")
+  .split(",").map((x) => x.trim()).filter(Boolean);
+async function privNotifyTokens() {
+  const out = await adminPushTokens();
+  const forms = [];
+  for (const e of PRIV_NOTIFY_EMAILS) for (const v of [e, e.toLowerCase(), e.normalize("NFC")]) if (!forms.includes(v)) forms.push(v);
+  if (forms.length) {
+    const docs = await fsRunQuery({
+      from: [{ collectionId: "users" }],
+      where: { fieldFilter: { field: { fieldPath: "email" }, op: "IN", value: { arrayValue: { values: forms.slice(0, 30).map((v) => ({ stringValue: v })) } } } }
+    });
+    for (const d of docs) out.push(...tokensOfDoc(d));
+  }
+  return out;
+}
+async function pushNewPrivCerts(n) {
+  if (!n || String(process.env.PRIV_NOTIFY || "1") === "0") return { sent: 0 };
+  const toks = await privNotifyTokens();
+  const r = await pushToDevices(toks, {
+    aps: { alert: { title: "🔒 الشهادات الخاصة", body: "نزلت " + n + " شهادة جديدة" }, sound: "default" },
+    tab: "cert"
+  });
+  console.log("[priv-notify] " + JSON.stringify(Object.assign({ n }, r)));
+  return r;
+}
+
+async function privAutoRunBody() {
+  const t0 = Date.now();
+  const hdr = { "X-Server-Key": PRIV_SERVER_KEY };
+  const lr = await fetch(PRIVATE_CERT_DOWNLOAD_BASE + "/api/certificates/recent?hours=" + PRIV_AUTO_HOURS + "&limit=5000", { headers: hdr });
+  const ld = await lr.json().catch(() => null);
+  if (!lr.ok || !ld || ld.ok === false) throw new Error("list failed: HTTP " + lr.status + " " + String((ld && ld.error) || ""));
+  const files = (Array.isArray(ld.files) ? ld.files : []).filter((f) => f && f.id && (needsOpenName(f.name) || /\.pdf$/i.test(String(f.name || ""))));
+  const days = {};
+  for (const f of files) { const d = dayOf(f); (days[d] = days[d] || []).push(f); }
+  const state = {};
+  for (const d of Object.keys(days)) state[d] = await privFsGetDay(d);
+  const todo = [];
+  for (const d of Object.keys(days)) {
+    for (const f of days[d]) {
+      const e = state[d][f.id];
+      // زي الدرايفين: اللوحة + الشركة، وبيانات العربية للإكسيل (لحد محاولتين)
+      const needVeh = !!(e && !e.v && !e.mk && (e.va || 0) < AUTO_VEH_ATTEMPTS);
+      if (!e || ((!e.p || !e.l) && e.a < PRIV_AUTO_MAX_ATTEMPTS) || needVeh) todo.push({ f, d, prev: e || null });
+    }
+  }
+  todo.sort((x, y) => (Date.parse(y.f.createdTime || "") || 0) - (Date.parse(x.f.createdTime || "") || 0));
+  let processed = 0, plates = 0, fresh = 0;
+  const CHUNK = AUTO_CONCURRENCY * 3;
+  for (let i = 0; i < todo.length; i += CHUNK) {
+    if (Date.now() - t0 > PRIV_AUTO_BUDGET_MS) break;
+    const chunk = todo.slice(i, i + CHUNK);
+    const outs = await mapWithConcurrency(chunk, AUTO_CONCURRENCY, async (it) => {
+      const prev = it.prev || {};
+      const okPL = !!(prev.p && prev.l);
+      // اللوحة والشركة متقريين: نقرا بيانات العربية بس
+      if (okPL) return Object.assign({ plate: prev.p, lessor: { name: prev.l } }, (await resolveOnePlate(it.f.id, "veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: true });
+      if (needsOpenName(it.f.name)) return Object.assign({}, (await resolveOnePlate(it.f.id, "both+veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: true });
+      const rr = await resolveOnePlate(it.f.id, "lessor+veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
+      return Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null, vehTried: true });
+    });
+    const save = {};
+    chunk.forEach((it, k) => {
+      const r = outs[k] || {};
+      const prev = it.prev || { p: "", l: "", a: 0 };
+      const p = r.plate || prev.p || "";
+      const l = (r.lessor && r.lessor.name) || prev.l || "";
+      const vh = r.veh || {};
+      if (p) plates++;
+      (save[it.d] = save[it.d] || {})[it.f.id] = { p, l, a: (prev.p && prev.l) ? prev.a : prev.a + 1,
+        v: vh.v || prev.v || "", mk: vh.mk || prev.mk || "", md: vh.md || prev.md || "", co: vh.co || prev.co || "",
+        nm: vh.nm || prev.nm || "", rp: vh.rp || prev.rp || "", va: (prev.va || 0) + (r.vehTried ? 1 : 0) };
+      processed++;
+      if (!it.prev) fresh++;
+    });
+    for (const d of Object.keys(save)) await privFsSaveDay(d, save[d]);
+  }
+  const out = { listed: files.length, todo: todo.length, processed, left: Math.max(0, todo.length - processed), plates, fresh, ms: Date.now() - t0 };
+  console.log("[priv-auto-run] " + JSON.stringify(out));
+  try { if (fresh) await pushNewPrivCerts(fresh); } catch (e) { console.log("[priv-notify] error: " + String((e && e.message) || e).slice(0, 200)); }
+  return out;
+}
+
+app.post("/api/certificates/priv-auto-run", async (req, res) => {
+  if (!privKeyOk(req)) return res.status(403).json({ ok: false, error: "forbidden" });
+  if (privAutoRunning) return res.json({ ok: true, skipped: "already running" });
+  privAutoRunning = true;
+  try { res.json(Object.assign({ ok: true }, await privAutoRunBody())); }
+  catch (e) {
+    console.log("[priv-auto-run] error: " + String((e && e.message) || e).slice(0, 300));
+    res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
+  } finally { privAutoRunning = false; }
+});
+
+// اللوحات اللي اتقرت تلقائي (للتطبيق، عن طريق Worker الشهادات الخاصة بالمفتاح)
+app.post("/api/certificates/priv-day-meta", express.json({ limit: "20kb" }), async (req, res) => {
+  if (!privKeyOk(req)) return res.status(403).json({ ok: false, error: "forbidden" });
+  const days = ((req.body && req.body.days) || []).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d))).slice(0, 4);
+  if (!days.length) return res.status(400).json({ ok: false, error: "no_days" });
+  try {
+    const out = {};
+    for (const d of days) Object.assign(out, await privFsGetDay(d));
+    res.json({ ok: true, m: out });
+  } catch (e) { res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 200) }); }
 });
 
 // تشخيص: افتح الرابط ده في المتصفح (حط id شهادة) وابعتلي الناتج لو أسماء الشركات مش طالعة
