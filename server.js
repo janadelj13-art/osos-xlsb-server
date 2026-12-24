@@ -1186,6 +1186,12 @@ const AUTO_CONCURRENCY = Math.max(1, Math.min(32, Number(process.env.AUTO_CONCUR
 const AUTO_MAX_ATTEMPTS = 8;   // 20/12: كان 3 -- الشهادات اللي فشلت بالقارئ القديم تتقرا تاني بالجديد
 const AUTO_VEH_ATTEMPTS = 2;    // محاولات قراية بيانات العربية (الهيكل/المصنع/الطراز/اللون) للشهادة
 let autoRunning = false;
+// 24/12 (جان): الاستخراج الفوري
+// - AUTO_FAST_FIRST: الشهادة الجديدة بتتقري لوحتها وشركتها بس الأول (التقرير يطلع على طول)،
+//   وبيانات العربية (للإكسيل) بتتقري في الجولة اللي بعدها (بعد دقيقة). AUTO_FAST_FIRST=0 يرجّع القديم.
+// - autoRerun: لو الـWorker لقى شهادة جديدة والجولة لسه شغالة -> جولة تانية على طول بعد ما تخلص (بدل ما تستنى)
+const AUTO_FAST_FIRST = String(process.env.AUTO_FAST_FIRST || "1") !== "0";
+let autoRerun = false;
 let gcpTok = { v: "", exp: 0 };
 
 function keyEq(a, b) {
@@ -2297,7 +2303,9 @@ async function autoRunBody() {
       const haveVeh = !!(it.prev && (it.prev.v || it.prev.mk));
       const rpNeed = !!(it.prev && certNeedRp(it.prev, it.f.name));
       const verNeed = certNeedVer(it.prev);
-      const vehDone = (haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS)) && !rpNeed && !verNeed;
+      // شهادة جديدة (أو لوحتها/شركتها لسه ناقصة): اللوحة والشركة بس دلوقتي، والباقي الجولة الجاية
+      const fastFirst = AUTO_FAST_FIRST && it.pri === 0 && !it.pendingRep && !(it.prev && it.prev.p && it.prev.l);
+      const vehDone = fastFirst || ((haveVeh || !!(it.prev && (it.prev.va || 0) >= AUTO_VEH_ATTEMPTS)) && !rpNeed && !verNeed);
       let r;
       if (it.pendingRep) r = { plate: it.prev.p, lessor: { name: it.prev.l, cr: it.prev.c || null } };
       else if (needsOpenName(it.f.name)) r = await resolveOnePlate(it.f.id, vehDone ? "both" : "both+veh", serverHdr);
@@ -2308,6 +2316,7 @@ async function autoRunBody() {
         const rr = await resolveOnePlate(it.f.id, vehDone ? "lessor" : "lessor+veh", serverHdr);
         r = Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null });
       }
+      if (fastFirst) return r;
       if (!vehDone && !(r && r.veh)) {
         const rv = await resolveOnePlate(it.f.id, "veh", serverHdr);
         r = Object.assign({}, r || {}, { veh: (rv && rv.veh) || null, vehTried: true });
@@ -2763,10 +2772,14 @@ app.post("/api/certificates/day-meta", express.json({ limit: "20kb" }), async (r
 
 app.post("/api/certificates/auto-run", async (req, res) => {
   if (!SERVER_KEY || !keyEq(req.headers["x-server-key"] || "", SERVER_KEY)) return res.status(403).json({ ok: false, error: "forbidden" });
-  if (autoRunning) return res.json({ ok: true, skipped: "already running" });
+  if (autoRunning) { autoRerun = true; return res.json({ ok: true, skipped: "already running", rerun: true }); }
   autoRunning = true;
   try {
-    res.json(Object.assign({ ok: true }, await autoRunOnce()));
+    let out = await autoRunOnce();
+    // شهادة جديدة وصلت والجولة شغالة -> جولة تانية على طول (لحد 5 ورا بعض)
+    for (let k = 0; autoRerun && k < 5; k++) { autoRerun = false; out = await autoRunOnce(); }
+    autoRerun = false;
+    res.json(Object.assign({ ok: true }, out));
   } catch (e) {
     console.log("[auto-run] error: " + String((e && e.message) || e).slice(0, 300));
     res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
@@ -2788,6 +2801,7 @@ const PRIV_AUTO_HOURS = 72;
 const PRIV_AUTO_BUDGET_MS = 4 * 60 * 1000;   // الجولة 4 دقايق بالكتير، والباقي يكمّل في اللي بعدها
 const PRIV_AUTO_MAX_ATTEMPTS = 8;   // 21/12: كان 3 -- عشان الـ20 اللي فشلوا يتقروا تاني بالقارئ الجديد
 let privAutoRunning = false;
+let privAutoRerun = false;   // 24/12: زي autoRerun
 
 function privKeyOk(req) {
   return !!PRIV_SERVER_KEY && keyEq(req.headers["x-server-key"] || "", PRIV_SERVER_KEY);
@@ -2880,7 +2894,9 @@ async function privAutoRunBody() {
       if (!e || ((!e.p || !e.l) && e.a < PRIV_AUTO_MAX_ATTEMPTS) || needVeh) todo.push({ f, d, prev: e || null });
     }
   }
-  todo.sort((x, y) => (Date.parse(y.f.createdTime || "") || 0) - (Date.parse(x.f.createdTime || "") || 0));
+  // 24/12: الجديد (أو اللي لوحته/شركته ناقصة) الأول، وبعدين بيانات العربية -- وكل واحدة بالأحدث
+  const privPri = (it) => (it.prev && it.prev.p && it.prev.l ? 1 : 0);
+  todo.sort((x, y) => (privPri(x) - privPri(y)) || ((Date.parse(y.f.createdTime || "") || 0) - (Date.parse(x.f.createdTime || "") || 0)));
   let processed = 0, plates = 0, fresh = 0;
   const CHUNK = AUTO_CONCURRENCY * 3;
   for (let i = 0; i < todo.length; i += CHUNK) {
@@ -2891,9 +2907,11 @@ async function privAutoRunBody() {
       const okPL = !!(prev.p && prev.l);
       // اللوحة والشركة متقريين: نقرا بيانات العربية بس
       if (okPL) return Object.assign({ plate: prev.p, lessor: { name: prev.l } }, (await resolveOnePlate(it.f.id, "veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: true });
-      if (needsOpenName(it.f.name)) return Object.assign({}, (await resolveOnePlate(it.f.id, "both+veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: true });
-      const rr = await resolveOnePlate(it.f.id, "lessor+veh", hdr, PRIVATE_CERT_DOWNLOAD_BASE);
-      return Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null, vehTried: true });
+      // 24/12: الجديدة: اللوحة والشركة بس (بيانات العربية الجولة الجاية) -- AUTO_FAST_FIRST=0 يرجّع القديم
+      const vx = AUTO_FAST_FIRST ? "" : "+veh";
+      if (needsOpenName(it.f.name)) return Object.assign({}, (await resolveOnePlate(it.f.id, "both" + vx, hdr, PRIVATE_CERT_DOWNLOAD_BASE)) || {}, { vehTried: !AUTO_FAST_FIRST });
+      const rr = await resolveOnePlate(it.f.id, "lessor" + vx, hdr, PRIVATE_CERT_DOWNLOAD_BASE);
+      return Object.assign({}, rr || {}, { plate: plateFromFileName(it.f.name) || (rr && rr.plate) || null, vehTried: !AUTO_FAST_FIRST });
     });
     const save = {};
     chunk.forEach((it, k) => {
@@ -2919,9 +2937,14 @@ async function privAutoRunBody() {
 
 app.post("/api/certificates/priv-auto-run", async (req, res) => {
   if (!privKeyOk(req)) return res.status(403).json({ ok: false, error: "forbidden" });
-  if (privAutoRunning) return res.json({ ok: true, skipped: "already running" });
+  if (privAutoRunning) { privAutoRerun = true; return res.json({ ok: true, skipped: "already running", rerun: true }); }
   privAutoRunning = true;
-  try { res.json(Object.assign({ ok: true }, await privAutoRunBody())); }
+  try {
+    let out = await privAutoRunBody();
+    for (let k = 0; privAutoRerun && k < 5; k++) { privAutoRerun = false; out = await privAutoRunBody(); }
+    privAutoRerun = false;
+    res.json(Object.assign({ ok: true }, out));
+  }
   catch (e) {
     console.log("[priv-auto-run] error: " + String((e && e.message) || e).slice(0, 300));
     res.status(500).json({ ok: false, error: String((e && e.message) || e).slice(0, 300) });
